@@ -5,7 +5,7 @@ import { apply } from '../lib/index.js';
 
 // Exercise the public HTTP route with both documented DSH session shapes.
 // Lifecycle/model execution is a double; real-runtime acceptance is separate.
-function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams } = {}) {
+function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams, tokenMeter, llm, prepare, sessionTitle } = {}) {
   const records = new Map();
   const agents = new Map();
   const creations = [];
@@ -62,10 +62,14 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
     sessions: {
       get(id) { const record = records.get(id); return record?.live ? record.session : undefined; },
       flush: async () => {},
+      prepare,
     },
     sessionPersistence: {},
     agentPresets,
     agentTeams,
+    tokenMeter,
+    llm,
+    sessionTitle,
     agentDefaultModel: defaultSelection === undefined ? undefined : {
       currentSelection() { defaultReads++; return structuredClone(defaultSelection); },
     },
@@ -127,7 +131,7 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
     });
     return { status, body: payload };
   }
-  return { request, records, agents, creations, attached, prompt, append,
+  return { request, records, agents, creations, attached, prompt, append, makeSession, agentFor,
     get reads() { return reads; }, get resumes() { return resumes; }, get defaultReads() { return defaultReads; } };
 }
 
@@ -333,6 +337,202 @@ test('Team mode is not read from subagent sources or hosts without the mode API'
     const result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 1 });
     assert.equal(result.status, 200, JSON.stringify(result.body));
   }
+});
+
+// A long conversation compacts itself: once inside turn 2 (part of the prefix a
+// turn-3 version inherits) and once inside turn 3 (cut off with that turn).
+function compactedHarness(measured, { window = 1000, maxTokens, failInfo = false } = {}) {
+  const prepared = [];
+  const measuredDrafts = [];
+  const h = harness(true, false, {
+    prepare(id, options) { const draft = { id, ...structuredClone(options) }; prepared.push(draft); return draft; },
+    tokenMeter: {
+      measure(draft) { measuredDrafts.push(draft); return { totalTokens: measured }; },
+      estimateMessage: message => message.content.filter(block => block.type === 'text').reduce((sum, block) => sum + block.text.length, 0),
+    },
+    llm: { async resolveModelInfo(provider, model) {
+      if (failInfo) throw new Error('model catalog offline');
+      assert.deepEqual([provider, model], ['qa', 'qa']);
+      return { provider, id: model, context: { contextWindow: window }, defaultMaxTokens: 100 };
+    } },
+  });
+  const source = h.records.get('source');
+  if (maxTokens !== undefined) source.events[0].data.header.config.maxTokens = maxTokens;
+  const compact = turn => {
+    h.append(source, 'compaction/start', { turn });
+    h.append(source, 'compaction/summary', { summary: [{ type: 'text', text: `summary ${turn}` }] });
+    h.append(source, 'user/message', { id: `checkpoint-${turn}`, role: 'user', source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: `checkpoint ${turn}` }], surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } });
+    h.append(source, 'compaction/end', { turn });
+  };
+  // The harness's turns are [turn/start, user/message, turn/end]: reopen turn 2
+  // to put its compaction inside, then add turn 3 with its own.
+  const turnTwoEnd = source.events.pop();
+  compact(2);
+  h.append(source, 'turn/end', turnTwoEnd.data);
+  h.append(source, 'turn/start', { turn: 3 });
+  h.append(source, 'user/message', h.prompt('third'));
+  compact(3);
+  h.append(source, 'turn/end', { turn: 3 });
+  return { h, source, prepared, measuredDrafts };
+}
+
+const turnThree = source => source.events.findLast(event => event.type === 'user/message' && event.data.source.kind === 'user');
+
+for (const action of ['edit', 'retry']) {
+  test(`${action}: a version whose history and prompt exceed the model window is refused before any session exists`, async () => {
+    const { h, source, prepared, measuredDrafts } = compactedHarness(1000, { window: 1000 });
+    const before = structuredClone(source.events);
+    const result = await h.request('POST', { action, sessionId: 'source', turn: 3, eventSeq: turnThree(source).seq,
+      blockIndex: 0, text: 'edited third' });
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.code, 'context-window');
+    // 1000 inherited tokens plus the queued prompt, against the 1000-token window
+    // the message names.
+    assert.equal(result.body.tokens, 1000 + (action === 'edit' ? 'edited third' : 'third').length);
+    assert.equal(result.body.window, 1000);
+    assert.match(result.body.error, /上下文窗口/);
+    assert.equal(h.creations.length, 0, 'Nothing is created, so nothing is left in the sidebar');
+    assert.deepEqual([...h.records.keys()], ['source']);
+    assert.deepEqual(h.attached, []);
+    assert.deepEqual(source.events, before);
+    // The measured draft is exactly the seed a version would inherit: the
+    // turn-2 compaction is part of it, the turn-3 compaction is not.
+    assert.equal(prepared.length, 1);
+    assert.equal(measuredDrafts[0], prepared[0]);
+    const startOfThree = before.findLast(event => event.type === 'turn/start').seq;
+    const seed = prepared[0].seed;
+    assert.deepEqual(seed.slice(0, startOfThree), before.slice(0, startOfThree));
+    assert.equal(seed.length, startOfThree + 1);
+    assert.equal(seed.at(-1).type, 'message-tree/version');
+    assert.deepEqual(seed.filter(event => event.type === 'compaction/start').map(event => event.data.turn), [2]);
+    assert.equal(prepared[0].inheritedEventCount, seed.length);
+    assert.equal(prepared[0].meta.isSeeded, true);
+    assert.equal(prepared[0].meta.parentSession, 'source');
+  });
+}
+
+test('a version that fits after DSH compacts it is created from the measured seed', async () => {
+  const { h, source, prepared } = compactedHarness(700, { window: 1000 });
+  const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: turnThree(source).seq,
+    blockIndex: 0, text: 'edited third' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(h.creations[0].seed, prepared[0].seed);
+  assert.equal(h.creations[0].inheritedEventCount, prepared[0].inheritedEventCount);
+  assert.notEqual(prepared[0].id, result.body.sessionId, 'The measured draft never takes the version id');
+});
+
+test('the output a request reserves is not counted: DSH compacts a version below the window at its first step', async () => {
+  // 700 + 'third' lies between the window minus the 400-token output cap and the window.
+  let { h } = compactedHarness(700, { window: 1000, maxTokens: 400 });
+  let result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 3 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(h.creations.length, 1);
+  // Exactly the window still fits; one token more is refused.
+  ({ h } = compactedHarness(1000 - 'third'.length, { window: 1000, maxTokens: 400 }));
+  result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 3 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  ({ h } = compactedHarness(1001 - 'third'.length, { window: 1000, maxTokens: 400 }));
+  result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 3 });
+  assert.equal(result.status, 409, JSON.stringify(result.body));
+  assert.deepEqual([result.body.tokens, result.body.window], [1001, 1000]);
+});
+
+for (const action of ['edit', 'retry']) {
+  test(`${action} with stop-on-edit: a refusal cancels no running reply, and a fitting version is measured once`, async () => {
+    for (const measured of [1000, 700]) {
+      const { h, source, measuredDrafts } = compactedHarness(measured, { window: 1000 });
+      const cancelled = [];
+      h.agents.get('source').cancel = reason => cancelled.push(reason);
+      const result = await h.request('POST', { action, sessionId: 'source', turn: 3, eventSeq: turnThree(source).seq,
+        blockIndex: 0, text: 'edited third', stopPrevious: true });
+      if (measured === 1000) {
+        assert.equal(result.status, 409, JSON.stringify(result.body));
+        assert.deepEqual(cancelled, [], 'The reply the refused edit would have replaced keeps running');
+        assert.equal(h.creations.length, 0);
+      } else {
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        assert.deepEqual(cancelled, [{ kind: 'user' }]);
+        assert.equal(measuredDrafts.length, 1, 'A long history is not measured twice');
+      }
+    }
+  });
+}
+
+test('without stop-on-edit the version is measured once, on the creation path', async () => {
+  const { h, measuredDrafts } = compactedHarness(700, { window: 1000 });
+  const plain = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 3 });
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  assert.equal(measuredDrafts.length, 1);
+});
+
+test('an unavailable measurement never blocks a version', async () => {
+  const { h, source } = compactedHarness(5000, { failInfo: true });
+  const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: turnThree(source).seq,
+    blockIndex: 0, text: 'edited third' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+});
+
+test('Sidechat and subagent children are never versions: not in the tree, not stopped by an edit, and roots of their own edits', async () => {
+  const h = harness(true);
+  const edited = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: 'B' });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  const branch = edited.body.sessionId;
+  // DSH 0.2.3-alpha.3 `/side` forks a seeded child with origin 'side'.
+  const source = h.records.get('source');
+  for (const [id, origin] of [['side-chat', 'side'], ['helper', 'subagent']]) {
+    const record = h.makeSession(id, structuredClone(source.events), { parentSession: branch, origin, isSeeded: true }, source.events.length);
+    const agent = h.agentFor(record);
+    agent.cancel = () => { throw new Error(`${id} must not be stopped by an edit of its parent's conversation`); };
+  }
+  const tree = await h.request('GET', undefined, branch);
+  assert.equal(tree.status, 200, JSON.stringify(tree.body));
+  assert.deepEqual(tree.body.versions.map(version => version.sessionId).sort(), [branch, 'source'].sort());
+  const retried = await h.request('POST', { action: 'retry', sessionId: branch, turn: 1, stopPrevious: true });
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  // Editing inside the side chat makes it the root of a family of its own.
+  const sideUser = h.records.get('side-chat').events.findLast(event => event.type === 'user/message');
+  const sideEdit = await h.request('POST', { action: 'edit', sessionId: 'side-chat', eventSeq: sideUser.seq, blockIndex: 0, text: 'side edit' });
+  assert.equal(sideEdit.status, 200, JSON.stringify(sideEdit.body));
+  assert.equal(h.records.get(sideEdit.body.sessionId).session.header.parentSession, 'side-chat');
+  const sideTree = await h.request('GET', undefined, sideEdit.body.sessionId);
+  const versions = sideTree.body.versions;
+  assert.deepEqual(versions.map(version => version.sessionId).sort(), ['side-chat', sideEdit.body.sessionId].sort());
+  const sideRoot = versions.find(version => version.sessionId === 'side-chat');
+  assert.equal(sideRoot.parentSessionId, undefined, 'The side chat is drawn as its family\'s original');
+  assert.equal(versions.find(version => version.sessionId === sideEdit.body.sessionId).targetTurn, 2);
+  const familyOfSource = await h.request('GET', undefined, 'source');
+  assert.ok(!familyOfSource.body.versions.some(version => version.sessionId === sideEdit.body.sessionId));
+});
+
+test('a version takes the name the user gave its parent after the point it branches from', async () => {
+  const renamed = [];
+  const h = harness(true, false, { sessionTitle: { rename(session, title) { renamed.push([session.id, title]); } } });
+  const source = h.records.get('source');
+  const title = (text, kind) => h.append(source, 'session/title', { title: text, messageSeqs: [], source: { kind } });
+  // A title inside the inherited prefix is already the version's own.
+  source.events.splice(1, 0, { seq: 1, type: 'session/title', data: { title: 'Inherited', messageSeqs: [], source: { kind: 'user' } } });
+  source.events.forEach((event, seq) => { event.seq = seq; });
+  let result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 1 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(renamed, []);
+  title('Automatic later title', 'provider');
+  result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 1 });
+  assert.deepEqual(renamed, [], 'Automatic titles describe the later conversation and stay with it');
+  title('Family name', 'user');
+  for (const body of [{ action: 'retry', turn: 1 }, { action: 'edit', eventSeq: 3, blockIndex: 0, text: 'edited' }]) {
+    result = await h.request('POST', { sessionId: 'source', ...body });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.deepEqual(renamed.at(-1), [result.body.sessionId, 'Family name']);
+  }
+  assert.equal(renamed.length, 2);
+});
+
+test('a refused carried title never fails the version', async () => {
+  const h = harness(true, false, { sessionTitle: { rename() { throw new Error('title service disposed'); } } });
+  h.append(h.records.get('source'), 'session/title', { title: 'Family name', messageSeqs: [], source: { kind: 'user' } });
+  const result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 2 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
 });
 
 test('tree cache sees new live events without re-snapshotting an unchanged log', async () => {

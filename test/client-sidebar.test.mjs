@@ -11,6 +11,8 @@ function setup(prefs = { foldSidebar: true, rememberPath: true }) {
   const effects = [];
   const Original = props => props;
   const entry = { component: Original, children: { native: {} }, store: {} };
+  const OriginalRename = props => props;
+  const renameEntry = { component: OriginalRename, options: { id: 'workspace.session-rename' } };
   let plugin;
   const hooks = [];
   let hookIndex = 0;
@@ -39,12 +41,12 @@ function setup(prefs = { foldSidebar: true, rememberPath: true }) {
     }, console,
   });
   const slots = {
-    entriesOfSlot: () => [entry],
+    entriesOfSlot: name => name === 'shell.overlay' ? [{ component: () => null, options: { id: 'workspace.row-toast' } }, renameEntry] : [entry],
     inject(_name, fn) { const dispose = fn(); if (dispose) cleanups.push(dispose); },
     register: () => () => {},
   };
   plugin.apply({
-    get: name => ({ slots, sessions: { list: {} }, uiWorkspace: { openSession() {} } })[name],
+    get: name => ({ slots, sessions: { list: { getSnapshot: () => list } }, uiWorkspace: { openSession() {} } })[name],
     effect: fn => fn(),
   });
   const row = (id, extra = {}) => ({ id, title: id, updatedAt: 1, running: false, retainedBy: {}, ...extra });
@@ -72,8 +74,62 @@ function setup(prefs = { foldSidebar: true, rememberPath: true }) {
     while (effects.length) effects.shift()();
     return result.props;
   }
-  return { entry, Original, props, get list() { return list; }, set list(value) { list = value; }, workspace, viewState, storage, statuses, opens, render, cleanups };
+  // The native rename dialog, as every rename entry point opens it.
+  const renamed = [];
+  const renameProps = { renameSession: async (id, title) => { renamed.push([id, title]); }, settleSessionRename() {} };
+  function renderRename() {
+    hookIndex = 0;
+    const result = renameEntry.component(renameProps);
+    while (effects.length) effects.shift()();
+    return result.props;
+  }
+  return { entry, Original, renameEntry, OriginalRename, renameProps, renamed, renderRename, props,
+    get list() { return list; }, set list(value) { list = value; }, workspace, viewState, storage, statuses, opens, render, cleanups };
 }
+
+test('with grouping on, renaming the merged row names every version of the conversation, the original first', async () => {
+  const h = setup();
+  await h.renderRename().renameSession('root', 'Family title');
+  // Not the subagent, the unrelated session or the orphan; archived versions are still versions.
+  assert.deepEqual(h.renamed, [['root', 'Family title'], ['child', 'Family title'], ['nested', 'Family title']]);
+});
+
+test('renaming a version from its header or the shortcut names the whole family too', async () => {
+  const h = setup();
+  await h.renderRename().renameSession('nested', 'From the header');
+  assert.deepEqual(h.renamed.map(([id]) => id), ['nested', 'child', 'root']);
+});
+
+test('a side chat, a subagent or an unlisted session is renamed alone', async () => {
+  const h = setup();
+  h.list.ids.push('side');
+  h.list.byId.side = { id: 'side', title: 'side', origin: 'side', parentId: 'child', retainedBy: {} };
+  for (const id of ['side', 'subagent', 'unknown']) await h.renderRename().renameSession(id, 'Alone');
+  assert.deepEqual(h.renamed.map(([id]) => id), ['side', 'subagent', 'unknown']);
+});
+
+test('a failed family rename still tries every member and reports the failure; a failed original stops', async () => {
+  const h = setup();
+  h.renameProps.renameSession = async (id, title) => {
+    h.renamed.push([id, title]);
+    if (id === 'child') throw new Error('child is busy');
+  };
+  await assert.rejects(h.renderRename().renameSession('root', 'Partly'), /child is busy/);
+  assert.deepEqual(h.renamed.map(([id]) => id), ['root', 'child', 'nested']);
+  h.renamed.length = 0;
+  h.renameProps.renameSession = async id => { h.renamed.push([id]); throw new Error('refused'); };
+  await assert.rejects(h.renderRename().renameSession('root', 'Refused'), /refused/);
+  assert.deepEqual(h.renamed, [['root']]);
+});
+
+test('grouping off leaves the native rename dialog untouched, and unloading restores it', () => {
+  const h = setup({ rememberPath: true });
+  assert.equal(h.renderRename(), h.renameProps);
+  const grouped = setup();
+  assert.notEqual(grouped.renameEntry.component, grouped.OriginalRename);
+  for (const dispose of grouped.cleanups) dispose();
+  assert.equal(grouped.renameEntry.component, grouped.OriginalRename);
+});
 
 test('folding is opt-in and preserves the original native sidebar props when disabled', () => {
   const h = setup({});
@@ -108,6 +164,70 @@ test('opening the root honors rememberPath and skips archived remembered version
   const noRemember = setup({ foldSidebar: true, rememberPath: false });
   noRemember.render().open('root');
   assert.deepEqual(noRemember.opens, ['root']);
+});
+
+test('the former remember switch migrates: on means last viewed, off means the original, unset means most recent', () => {
+  const stored = h => JSON.parse(h.storage.get('dsh-plugin-message-tree:prefs'));
+  for (const [prefs, expected] of [
+    [{ foldSidebar: true, rememberPath: true }, 'last'],
+    [{ foldSidebar: true, rememberPath: false }, 'root'],
+    [{ foldSidebar: true }, 'recent'],
+    [{ foldSidebar: true, openVersion: 'root', rememberPath: true }, 'root'],
+    [{ foldSidebar: true, openVersion: 'newest' }, 'recent'],
+  ]) {
+    const h = setup(prefs);
+    h.workspace.archivedSessionIds = [];
+    h.list.byId.child.retainedBy = {};
+    h.list.byId.nested = { ...h.list.byId.nested, updatedAt: 20 };
+    h.storage.set('dsh-plugin-message-tree:active-path', JSON.stringify({ root: 'child' }));
+    h.render().open('root');
+    assert.deepEqual(h.opens, [{ last: 'child', root: 'root', recent: 'nested' }[expected]], JSON.stringify(prefs));
+    assert.equal(stored(h).openVersion, prefs.openVersion);
+  }
+});
+
+test('most recent: the merged row opens the family member with the latest activity', () => {
+  const h = setup({ foldSidebar: true, openVersion: 'recent' });
+  h.storage.set('dsh-plugin-message-tree:active-path', JSON.stringify({ root: 'root' }));
+  // child (10) is newer than root (1); nested (30) is newer still but archived.
+  h.list.byId.nested = { ...h.list.byId.nested, updatedAt: 30 };
+  h.render().open('root');
+  assert.deepEqual(h.opens, ['child'], 'the last viewed root and the archived version do not win');
+  h.workspace.archivedSessionIds = [];
+  h.list.byId.side = { id: 'side', origin: 'side', parentId: 'root', updatedAt: 99, retainedBy: {} };
+  h.list.ids.push('side');
+  h.list.byId.blank = { id: 'blank', parentId: 'root', blank: true, updatedAt: 98, retainedBy: {} };
+  h.list.ids.push('blank');
+  h.render().open('root');
+  assert.equal(h.opens.at(-1), 'nested');
+  h.list.byId.root = { ...h.list.byId.root, updatedAt: 50 };
+  h.render().open('root');
+  assert.equal(h.opens.at(-1), 'root');
+});
+
+test('most recent: a version that needs attention, or a search hit, still opens first', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'recent' });
+  h.workspace.archivedSessionIds = [];
+  h.list.byId.nested = { ...h.list.byId.nested, updatedAt: 30 };
+  h.statuses.set('root', { running: false, completionUnread: true });
+  h.render().open('root');
+  assert.deepEqual(h.opens, ['root']);
+  h.statuses.set('root', { running: false, completionUnread: false });
+  h.props.searchSessions = async () => ({ items: [{ sessionId: 'child', snippet: 'explicit hit' }], hasMore: false });
+  const props = h.render();
+  await props.searchSessions('explicit', new AbortController().signal);
+  props.open('root');
+  assert.equal(h.opens.at(-1), 'child');
+  props.open('root');
+  assert.equal(h.opens.at(-1), 'nested');
+});
+
+test('the original mode always opens the original', () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = [];
+  h.storage.set('dsh-plugin-message-tree:active-path', JSON.stringify({ root: 'nested' }));
+  h.render().open('root');
+  assert.deepEqual(h.opens, ['root']);
 });
 
 test('native search results are deduplicated without discarding snippets or paging metadata', async () => {
@@ -318,8 +438,8 @@ test('multiple actionable versions use root then catalog order within each prior
   assert.equal(h.opens.at(-1), 'root');
 });
 
-test('archived, removed, blank, byId-only and subagent flags cannot create an unreachable family indicator', () => {
-  for (const exclude of ['archived', 'removed', 'blank', 'byId-only', 'subagent']) {
+test('archived, removed, blank, byId-only, subagent and side flags cannot create an unreachable family indicator', () => {
+  for (const exclude of ['archived', 'removed', 'blank', 'byId-only', 'subagent', 'side']) {
     const h = setup({ foldSidebar: true, rememberPath: false });
     h.statuses.set('child', { running: false, completionUnread: true, pendingInteraction: { kind: 'approval' } });
     if (exclude === 'archived') h.workspace.archivedSessionIds.push('child');
@@ -327,6 +447,7 @@ test('archived, removed, blank, byId-only and subagent flags cannot create an un
     if (exclude === 'blank') h.list.byId.child.blank = true;
     if (exclude === 'byId-only') { h.list.ids = h.list.ids.filter(id => id !== 'child' && id !== 'nested'); }
     if (exclude === 'subagent') h.list.byId.child.origin = 'subagent';
+    if (exclude === 'side') h.list.byId.child.origin = 'side';
     const props = h.render(), root = props.useSessionStatus(s => s).get('root');
     assert.equal(root.completionUnread, false, exclude);
     assert.equal(root.pendingInteraction, undefined, exclude);
@@ -376,6 +497,67 @@ test('unknown pending kinds and stale unread on a running version preserve ordin
     props.open('root');
     assert.deepEqual(h.opens, [rememberPath ? 'child' : 'root']);
   }
+});
+
+// DSH 0.2.3-alpha.3 ui-workspace tree.ts: the row selected for the main view's
+// session walks subagent and side sessions up their parentId through the list.
+function currentRowSessionId(list) {
+  let session = Object.values(list.byId).find(row => (row.retainedBy?.mainView ?? 0) > 0);
+  const seen = new Set();
+  while ((session?.origin === 'subagent' || session?.origin === 'side') && session.parentId !== undefined && !seen.has(session.id)) {
+    seen.add(session.id);
+    const parent = list.byId[session.parentId];
+    if (parent === undefined) break;
+    session = parent;
+  }
+  return session?.id;
+}
+
+test('a subagent or side chat of a hidden version in view keeps the grouped row selected', () => {
+  for (const origin of ['side', 'subagent']) for (const listed of [true, false]) {
+    const h = setup();
+    h.list.byId.child.retainedBy = {};
+    h.list.byId.owned = { id: 'owned', origin, parentId: 'nested', running: false, updatedAt: 1, retainedBy: { mainView: 1 } };
+    if (listed) h.list.ids.push('owned');
+    // A subagent of that one still names its real creator.
+    h.list.byId.deeper = { id: 'deeper', origin: 'subagent', parentId: 'owned', retainedBy: {} };
+    const list = h.render().useSessions(state => state);
+    assert.equal(currentRowSessionId(list), 'root', `${origin} listed=${listed}`);
+    assert.equal(list.byId.deeper, h.list.byId.deeper);
+    assert.equal(h.list.byId.owned.parentId, 'nested');
+  }
+  // A subagent of an original still points at it.
+  const h = setup();
+  assert.equal(h.render().useSessions(state => state.byId.subagent.parentId), 'root');
+});
+
+test('a Sidechat started from a version never joins the family row, its activity, search or remembered path', async () => {
+  // DSH 0.2.3-alpha.3 `/side` sessions are seeded children with origin 'side'.
+  const h = setup();
+  h.workspace.archivedSessionIds = [];
+  h.list.byId.child = { ...h.list.byId.child, running: false, updatedAt: 5, retainedBy: {} };
+  h.statuses.set('child', { running: false, completionUnread: false });
+  h.list.ids.push('side');
+  h.list.byId.side = { id: 'side', title: 'side chat', origin: 'side', parentId: 'child', updatedAt: 50, running: true, retainedBy: { mainView: 1 } };
+  h.statuses.set('side', { running: true, completionUnread: true, pendingInteraction: { kind: 'approval' } });
+  h.props.searchSessions = async () => ({ items: [{ sessionId: 'side', snippet: 'side match' }], hasMore: false });
+  const props = h.render();
+  const list = props.useSessions(state => state);
+  assert.equal(list.byId.root.running, false);
+  assert.equal(list.byId.root.updatedAt, 5);
+  assert.equal(list.byId.root.retainedBy.mainView || 0, 0);
+  assert.ok(list.ids.includes('side'), 'the native row stays for DSH to hide and to walk through');
+  assert.equal(list.byId.side.origin, 'side');
+  assert.equal(currentRowSessionId(list), 'root', 'the grouped row stays selected while the side chat is open');
+  assert.equal(h.list.byId.side.parentId, 'child', 'the real catalog keeps the real parent');
+  const root = props.useSessionStatus(s => s).get('root');
+  assert.equal(root.running, false);
+  assert.equal(root.completionUnread, false);
+  assert.equal(root.pendingInteraction, undefined);
+  assert.equal((await props.searchSessions('side', new AbortController().signal)).items.length, 0);
+  assert.equal(h.storage.get('dsh-plugin-message-tree:active-path'), undefined, 'a side chat is never remembered as the viewed version');
+  props.open('root');
+  assert.deepEqual(h.opens, ['root']);
 });
 
 test('subagents outside catalog ids remain available to native child activity projection', () => {

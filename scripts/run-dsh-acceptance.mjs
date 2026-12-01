@@ -75,7 +75,10 @@ try {
       const { DatabaseSync } = await import('node:sqlite');
       const db = new DatabaseSync(join(home, 'sessions/.segments/sessions.sqlite'), { readOnly: true });
       try {
-        const { forks } = db.prepare('SELECT count(*) AS forks FROM segments WHERE parent_segment_uuid IS NOT NULL').get();
+        // Schema v1 (0.2.3-alpha.1/.2) links parents by UUID; v2 and later (alpha.3) by integer id.
+        const columns = db.prepare('PRAGMA table_info(segments)').all().map(column => column.name);
+        const parent = columns.includes('parent_id') ? 'parent_id' : 'parent_segment_uuid';
+        const { forks } = db.prepare(`SELECT count(*) AS forks FROM segments WHERE ${parent} IS NOT NULL`).get();
         assert.ok(forks > 0, 'SQLite branches must reference their parent prefix instead of copying it');
       } finally { db.close(); }
     }

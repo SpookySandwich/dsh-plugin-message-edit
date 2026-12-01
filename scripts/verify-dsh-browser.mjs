@@ -9,7 +9,7 @@ import { launchQA, settleTree } from './browser-qa-utils.mjs';
 const qa = await launchQA('sidebar-current');
 const { page, out, origin } = qa;
 const host = JSON.parse(await readFile(join(qa.home, 'process.json'), 'utf8')).version;
-const nativeIdSearch = ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.1', '0.2.3-alpha.2'].includes(host);
+const nativeIdSearch = ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(host);
 const evidence = { source: process.env.DSH_QA_SHA, host, browser: qa.browser.version(), checks: [], errors: qa.errors, httpErrors: qa.httpErrors };
 const rows = () => page.locator('[class*="_searchResultRow"]');
 const row = id => page.locator(`[data-row-key="session:${id}"]`);
@@ -29,18 +29,31 @@ async function open(id) {
   if (await chat.isVisible()) await chat.click();
   await page.getByRole('button', { name: 'Edit message', exact: true }).first().waitFor();
 }
-async function prefs(foldSidebar, rememberPath) {
+// remember: true = the version I last viewed, false = the original, or a mode name.
+const openMode = remember => typeof remember === 'string' ? remember : remember ? 'last' : 'root';
+let initialOpenMode;
+async function prefs(foldSidebar, remember) {
   await page.getByRole('button', { name: 'Account menu' }).click();
   await page.getByRole('menuitem', { name: /Settings/ }).click();
   await page.getByRole('button', { name: 'Message Edit', exact: true }).click();
   await page.getByRole('checkbox', { name: 'Group versions into one sidebar entry' }).setChecked(foldSidebar);
-  await page.getByRole('checkbox', { name: 'Remember the version I was viewing' }).setChecked(rememberPath);
+  const select = page.getByRole('combobox', { name: 'Open a conversation at', exact: true });
+  initialOpenMode ??= await select.inputValue();
+  await select.selectOption(openMode(remember));
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   assert.deepEqual(await page.evaluate(() => {
     const p = JSON.parse(localStorage.getItem('dsh-plugin-message-tree:prefs'));
-    return [p.foldSidebar, p.rememberPath];
-  }), [foldSidebar, rememberPath]);
+    return [p.foldSidebar, p.openVersion];
+  }), [foldSidebar, openMode(remember)]);
 }
+async function renameFrom(target, title) {
+  await row(target).locator('[class*="_title"]').first().dblclick();
+  const input = page.getByRole('textbox', { name: 'Session name', exact: true });
+  await input.fill(title);
+  await page.getByRole('button', { name: 'Rename', exact: true }).click();
+  await input.waitFor({ state: 'detached' });
+}
+const titles = ids => page.evaluate(ids => ids.map(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.title), ids);
 async function edit(text, index = 0, images = 2) {
   await page.getByRole('button', { name: 'Edit message', exact: true }).nth(index).click();
   await page.locator('textarea').fill(text);
@@ -94,6 +107,8 @@ try {
   await clearSearch();
   await checkpoint('native root-ID search contract', { supported: nativeIdSearch, host });
   await prefs(true, false);
+  assert.equal(initialOpenMode, 'recent');
+  await checkpoint('opening a conversation defaults to the most recently active version');
   const child = await edit('ChildOnlyZephyr Live edited prompt; keep both images.');
   await page.waitForFunction(() => document.querySelectorAll('[data-row-key="session:session-qa-live"]').length === 1);
   assert.equal(await row(child).count(), 0);
@@ -177,6 +192,36 @@ try {
   await settleTree(page);
   await page.screenshot({ path: join(out, 'current-versions-wide.png') });
   await checkpoint('Versions tree renders grouped family');
+
+  // Renaming the grouped row names the whole conversation (#15).
+  await renameFrom(root, 'Family rename QA');
+  await page.waitForFunction(ids => ids.every(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.title === 'Family rename QA'), [root, child, sibling]);
+  await open(sibling);
+  await page.waitForFunction(() => document.title.startsWith('Family rename QA'));
+  assert.deepEqual(await titles([other]), ['Cold: two images']);
+  await renameFrom(root, 'Live: two images');
+  await page.waitForFunction(ids => ids.every(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.title === 'Live: two images'), [root, child, sibling]);
+  await checkpoint('grouped row rename renames every version and their headers');
+
+  // The grouped row opens the most recently active version (#16).
+  await prefs(true, 'recent');
+  const latest = await page.request.post(`${origin}/qa/followup`, { data: { sessionId: sibling, text: 'Latest activity in the sibling.' } });
+  assert.equal(latest.status(), 200);
+  await open(sibling); // read its reply: an unread completion would outrank every mode
+  await open(child);
+  await open(other);
+  await row(root).click();
+  await page.waitForFunction(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.retainedBy?.mainView > 0, sibling);
+  await checkpoint('most recent mode opens the latest active version, not the last viewed one');
+  await prefs(true, true);
+  await open(other);
+  await row(root).click();
+  await page.waitForFunction(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.retainedBy?.mainView > 0, sibling);
+  await open(child);
+  await open(other);
+  await row(root).click();
+  await page.waitForFunction(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.retainedBy?.mainView > 0, child);
+  await checkpoint('last viewed mode still opens the last viewed version');
   await writeFile(join(out, 'family.json'), JSON.stringify(evidence.family, null, 2));
   await qa.context.storageState({ path: join(out, 'browser-storage.json') });
   if (['0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5'].includes(host)) {

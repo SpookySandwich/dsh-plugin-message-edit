@@ -15,7 +15,7 @@ async function preferences(fold, remember) {
   await page.getByRole('button',{name:'Account menu'}).click(); await page.getByRole('menuitem',{name:/Settings/}).click();
   await page.getByRole('button',{name:'Message Edit',exact:true}).click();
   await page.getByRole('checkbox',{name:'Group versions into one sidebar entry'}).setChecked(fold);
-  await page.getByRole('checkbox',{name:'Remember the version I was viewing'}).setChecked(remember);
+  await page.getByRole('combobox',{name:'Open a conversation at',exact:true}).selectOption(remember?'last':'root');
   await page.getByRole('button',{name:'Close',exact:true}).click();
 }
 async function rename(id,title) { const result=await page.evaluate(({id,title})=>window.__qa.ctx.get('sessions').manager.rename(id,title),{id,title});assert.ok(result.ok,JSON.stringify(result)); }

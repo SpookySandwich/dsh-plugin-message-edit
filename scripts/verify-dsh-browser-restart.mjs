@@ -99,7 +99,7 @@ try {
   await page.waitForFunction(id => window.__qa.ctx.get('sessions').list.getSnapshot().byId[id]?.retainedBy?.mainView > 0, root);
   await check('Versions card navigation selects original');
 
-  await open(child); await settings(); await page.locator('.mtx-set select').selectOption('claude');
+  await open(child); await settings(); await page.locator('.mtx-set select').first().selectOption('claude');
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   const retryResponse = page.waitForResponse(r => r.url().endsWith('/message-tree') && r.request().method() === 'POST');
   await page.getByRole('button', { name: 'Retry this turn', exact: true }).first().click();

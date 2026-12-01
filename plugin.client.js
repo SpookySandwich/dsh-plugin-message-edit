@@ -143,13 +143,20 @@ const restoredFamilies = new Set();
 // While a root is in here we must not record it as the selection.
 const pendingRestore = new Set();
 
+// Subagent and Sidechat (`origin: 'side'`, DSH 0.2.3-alpha.3) sessions belong
+// to the conversation that started them. DSH hides them from the sidebar; they
+// are never versions, so they never join a family row or its activity.
+function ownedRow(row) {
+  return !!row && typeof row.origin === 'string';
+}
+
 // Sidebar-only projection: the real catalog remains available to VersionsView.
 function sidebarRoot(id, byId) {
   const seen = new Set([id]);
   let current = id;
-  while (byId[current] && byId[current].origin !== 'subagent') {
+  while (byId[current] && !ownedRow(byId[current])) {
     const parent = byId[current].parentId;
-    if (!parent || !byId[parent] || byId[parent].origin === 'subagent' || seen.has(parent)) break;
+    if (!parent || !byId[parent] || ownedRow(byId[parent]) || seen.has(parent)) break;
     seen.add(parent);
     current = parent;
   }
@@ -158,7 +165,16 @@ function sidebarRoot(id, byId) {
 
 function sidebarList(list) {
   // Native subagent activity can use byId-only entries absent from list.ids.
-  const byId = Object.fromEntries(Object.entries(list.byId).filter(([, row]) => row.origin === 'subagent'));
+  // DSH selects the row of a subagent or side conversation in view by walking
+  // its parentId to the first listed ordinary session. A hidden version is not
+  // listed, so the walk is pointed at the row that stands for that version.
+  const byId = {};
+  for (const [id, row] of Object.entries(list.byId)) {
+    if (!ownedRow(row)) continue;
+    const parent = list.byId[row.parentId];
+    const parentId = parent && !ownedRow(parent) ? sidebarRoot(row.parentId, list.byId) : row.parentId;
+    byId[id] = parentId === row.parentId ? row : { ...row, parentId };
+  }
   const ids = [];
   const seen = new Set();
   const catalogs = new Map();
@@ -167,7 +183,9 @@ function sidebarList(list) {
     if (!session) continue;
     const root = sidebarRoot(id, list.byId);
     if (!seen.has(root)) {
-      byId[root] = { ...list.byId[root], retainedBy: { ...list.byId[root].retainedBy } };
+      // An owned row is its own root; keep its redirected parentId.
+      const base = byId[root] ?? list.byId[root];
+      byId[root] = { ...base, retainedBy: { ...base.retainedBy } };
       ids.push(root);
       seen.add(root);
     }
@@ -202,7 +220,7 @@ function sidebarAttention(statuses, list, workspaces) {
   for (const id of ids) {
     const session = list.byId[id];
     const root = sidebarRoot(id, list.byId);
-    if (!session || session.blank || session.origin === 'subagent' || archived.has(id) || archived.has(root)) continue;
+    if (!session || session.blank || ownedRow(session) || archived.has(id) || archived.has(root)) continue;
     const status = statuses.get(id);
     if (!status) continue;
     const pending = ['approval', 'plan-review', 'question'].includes(status.pendingInteraction?.kind);
@@ -228,7 +246,7 @@ function sidebarStatuses(statuses, list, attention, workspaces) {
     });
   }
   for (const root of new Set(list.ids.map(id => sidebarRoot(id, list.byId)))) {
-    if (list.byId[root]?.origin === 'subagent' || workspaces.archivedSessionIds.includes(root)) continue;
+    if (ownedRow(list.byId[root]) || workspaces.archivedSessionIds.includes(root)) continue;
     const flags = attention.get(root);
     grouped.set(root, { ...grouped.get(root),
       completionUnread: !!flags?.completed,
@@ -261,7 +279,7 @@ function sidebarSearch(result, list, workspaces, archivedFilter, query = '', tar
   const archived = new Set(workspaces.archivedSessionIds);
   const visible = id => {
     const row = list.byId[id];
-    return row && !row.blank && row.origin !== 'subagent'
+    return row && !row.blank && !ownedRow(row)
       && (archivedFilter === 'show' || (archivedFilter === 'only' ? archived.has(id) : !archived.has(id)));
   };
   const titleOrIdMatches = id => q && ((list.byId[id]?.title || '').toLowerCase().includes(q) || id.toLowerCase().includes(q));
@@ -321,7 +339,8 @@ function installSidebarGrouping(slots) {
       latestView.current = { list, workspaces, attention };
       const active = list.ids.find(id => (list.byId[id]?.retainedBy?.mainView || 0) > 0);
       React.useEffect(() => {
-        if (prefs.foldSidebar && active) activePathStore.set(sidebarRoot(active, list.byId), active);
+        // A subagent or side conversation in view is not a version to reopen.
+        if (prefs.foldSidebar && active && !ownedRow(list.byId[active])) activePathStore.set(sidebarRoot(active, list.byId), active);
       }, [active, list, prefs.foldSidebar]);
       const useSessions = selector => props.useSessions(state => selector(state === list ? grouped : sidebarList(state)));
       const useWorkspaces = selector => props.useWorkspaces(() => selector(groupedWorkspaces));
@@ -336,6 +355,8 @@ function installSidebarGrouping(slots) {
           props.notifyArchivedNotOpenable?.();
           return;
         }
+        // The row decides which version opens; the bubble must not decide again.
+        if (prefs.openVersion === 'recent') restoredFamilies.add(id);
         // Native search keeps its AbortSignal alive through openSearchResult's
         // synchronous open call, then aborts it when the query clears/changes.
         // Keep root IDs for its local-title/content merge, but navigate to the
@@ -361,8 +382,15 @@ function installSidebarGrouping(slots) {
           props.open(actionable);
           return;
         }
-        const remembered = activePathStore.get(id);
-        props.open(prefs.rememberPath && remembered && list.byId[remembered] && !workspaces.archivedSessionIds.includes(remembered) ? remembered : id);
+        const archived = new Set(workspaces.archivedSessionIds);
+        let target;
+        if (prefs.openVersion === 'last') {
+          const remembered = activePathStore.get(id);
+          if (remembered && list.byId[remembered] && !archived.has(remembered)) target = remembered;
+        } else if (prefs.openVersion === 'recent') {
+          target = recentVersion(familyMembers(id, list).filter(member => !archived.has(member)), list.byId);
+        }
+        props.open(target || id);
       };
       // Native search clears its results whenever this callback changes.
       // Catalog/status updates must not restart an otherwise unchanged query;
@@ -388,19 +416,87 @@ function installSidebarGrouping(slots) {
   });
 }
 
+// The rename dialog every entry point opens: a row double-click, the row and
+// header menus, and the rename shortcut all commit through its renameSession.
+const RENAME_DIALOG_ID = 'workspace.session-rename';
+
+/** The sessions one grouped sidebar row stands for: the original and its versions. */
+function familyMembers(sessionId, list) {
+  const byId = list.byId || {};
+  if (!byId[sessionId] || ownedRow(byId[sessionId])) return [sessionId];
+  const root = sidebarRoot(sessionId, byId);
+  return (list.ids || []).filter(id => byId[id] && !ownedRow(byId[id]) && sidebarRoot(id, byId) === root);
+}
+
+/**
+ * The member with the latest activity. DSH's updatedAt is already the later of
+ * creation and the last prompt; blank and unlisted sessions never qualify.
+ */
+function recentVersion(ids, byId) {
+  let best;
+  for (const id of ids) {
+    const row = byId[id];
+    if (!row || row.blank || ownedRow(row)) continue;
+    if (best === undefined || (row.updatedAt || 0) > (byId[best].updatedAt || 0)) best = id;
+  }
+  return best;
+}
+
+/**
+ * With grouping on, one sidebar row is one conversation, so a rename names the
+ * conversation: every member gets the title, whichever row, menu or shortcut
+ * asked. Otherwise the row and a version's header disagree, and the next
+ * version inherits a stale name. Grouping off keeps per-session renames.
+ */
+function installFamilyRename(slots, sessions) {
+  if (typeof slots.entriesOfSlot !== 'function') return;
+  return slots.inject('shell.overlay', function () {
+    const entry = slots.entriesOfSlot('shell.overlay')
+      .find(row => row.component && ((row.options && row.options.id) || row.id) === RENAME_DIALOG_ID);
+    if (!entry) return;
+    const Original = entry.component;
+    function FamilyRenameDialog(props) {
+      const prefs = usePrefs();
+      const native = props.renameSession;
+      const renameSession = React.useCallback(async (sessionId, title) => {
+        // The named session first: on any failure it behaves as natively.
+        await native(sessionId, title);
+        let failure;
+        for (const id of familyMembers(sessionId, sessions.list.getSnapshot())) {
+          if (id === sessionId) continue;
+          try { await native(id, title); } catch (error) { failure = failure || error; }
+        }
+        if (failure) throw failure;
+      }, [native]);
+      return React.createElement(Original, prefs.foldSidebar && typeof native === 'function' ? { ...props, renameSession } : props);
+    }
+    entry.component = FamilyRenameDialog;
+    return function () { if (entry.component === FamilyRenameDialog) entry.component = Original; };
+  });
+}
+
 /* --------------------------------------------------------------- prefs -- */
 
 // Behaviour toggles, persisted next to the style choice. Both default to the
 // behaviour the user asked for rather than the old one.
 const PREFS_KEY = 'dsh-plugin-message-tree:prefs';
+// Which version opening a conversation lands on.
+const OPEN_VERSIONS = ['recent', 'last', 'root'];
 const PREFS_DEFAULTS = {
   // Opt in to one sidebar entry per conversation family.
   foldSidebar: false,
-  // Restore the last-viewed branch when reopening a conversation.
-  rememberPath: true,
+  // The most recently active version, like DeepSeek's newest branch.
+  openVersion: 'recent',
   // Cancel a still-running turn before an edit forks the conversation.
   stopOnEdit: true,
 };
+
+/** A stored choice, or the one the former on/off "remember" switch meant. */
+function storedOpenVersion(parsed) {
+  if (parsed && OPEN_VERSIONS.indexOf(parsed.openVersion) !== -1) return parsed.openVersion;
+  if (parsed && typeof parsed.rememberPath === 'boolean') return parsed.rememberPath ? 'last' : 'root';
+  return PREFS_DEFAULTS.openVersion;
+}
 
 const prefsStore = {
   value: null,
@@ -415,7 +511,8 @@ const prefsStore = {
       } catch (e) {}
       const out = {};
       for (const k in PREFS_DEFAULTS) {
-        out[k] = parsed && typeof parsed[k] === 'boolean' ? parsed[k] : PREFS_DEFAULTS[k];
+        out[k] = k === 'openVersion' ? storedOpenVersion(parsed)
+          : parsed && typeof parsed[k] === 'boolean' ? parsed[k] : PREFS_DEFAULTS[k];
       }
       this.value = out;
     }
@@ -666,6 +763,17 @@ async function openVersionTarget(navigation, v) {
   openWhenListed(navigation, v.sessionId);
 }
 
+/**
+ * Open a version the user picked in the ‹ › ring or the Versions tree. Landing
+ * on the original that way is a choice, so the open-a-conversation restore
+ * must not send them back to another version.
+ */
+function openChosenVersion(navigation, versions, v) {
+  const root = rootOf(versions, v && v.sessionId);
+  if (root) restoredFamilies.add(root);
+  return openVersionTarget(navigation, v);
+}
+
 function openWhenListed(navigation, sessionId) {
   const list = navigation.list;
   const open = navigation.openVersion;
@@ -687,7 +795,12 @@ async function mutate(operation) {
     body: JSON.stringify(operation),
   });
   const body = await res.json().catch(function () { return {}; });
-  if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const error = new Error(body.error || ('HTTP ' + res.status));
+    // Refusals the editor can explain in the user's language.
+    if (body.code === 'context-window') Object.assign(error, { code: body.code, tokens: body.tokens, window: body.window });
+    throw error;
+  }
   return body;
 }
 
@@ -1126,6 +1239,7 @@ return {
     // DSH 0.2 keeps catalog data in sessions and navigation in uiWorkspace.
     const navigation = { list: sessions.list, openVersion: id => uiWorkspace.openSession(id) };
     installSidebarGrouping(slots);
+    installFamilyRename(slots, sessions);
 
     ctx.effect(function () {
       if (sessions && sessions.list && typeof sessions.list.subscribe === 'function') {
@@ -1181,12 +1295,18 @@ return {
         styleDesc_claude: 'Retry, edit and copy under the bubble, revealed on hover. Cancel and Save sit below the editor.',
         deletedVersion: 'Deleted version',
         archivedTag: 'Archived',
-        rememberPathLabel: 'Remember the version I was viewing',
         foldSidebarLabel: 'Group versions into one sidebar entry',
-        foldSidebarHint: 'Keep all branches in the Versions tree while showing only the original conversation in the sidebar and search results.',
-        rememberPathHint: 'Reopening a conversation returns to the branch you last had open instead of the original. Off means it always opens the first version.',
+        foldSidebarHint: 'Keep all branches in the Versions tree while showing only the original conversation in the sidebar and search results. Renaming the entry renames every version.',
+        openVersionLabel: 'Open a conversation at',
+        openVersion_recent: 'The most recently active version',
+        openVersion_last: 'The version I last viewed',
+        openVersion_root: 'The original',
+        openVersionHint_recent: 'Opening a conversation goes to the version with the latest activity, the way DeepSeek returns to the newest branch. A version that needs you (an approval or an unread reply), or the one a search match came from, still opens first.',
+        openVersionHint_last: 'Opening a conversation returns to the version you last had open in this browser. A version that needs you (an approval or an unread reply), or the one a search match came from, still opens first.',
+        openVersionHint_root: 'Opening a conversation always goes to the original. A version that needs you (an approval or an unread reply), or the one a search match came from, still opens first.',
         stopOnEditLabel: 'Stop the running reply when I edit',
         stopOnEditHint: 'Editing or retrying cancels every reply still being generated in this conversation before branching, including other versions, so no superseded answer keeps spending tokens. This also lets you edit mid-reply. Off leaves them running.',
+        contextTooLong: 'This message and the conversation before it come to about {tokens} tokens, more than the model\'s {window}-token context window, so a new version could not reply. Edit or retry an earlier message instead.',
         previewUser: 'Rewrite this paragraph to be more concise.',
       },
       zh: {
@@ -1222,12 +1342,18 @@ return {
         styleDesc_claude: '气泡下方为重试、编辑与复制，悬停时显示；「取消 / 保存」位于编辑框下方。',
         deletedVersion: '已删除的版本',
         archivedTag: '已归档',
-        rememberPathLabel: '记住我正在查看的版本',
         foldSidebarLabel: '侧栏同一对话只显示一个入口',
-        foldSidebarHint: '侧栏和搜索合并同一对话的分支，所有版本仍可在版本树中查看和切换。',
-        rememberPathHint: '重新打开会话时回到上次查看的分支，而不是最初那条。关闭后始终打开第一个版本。',
+        foldSidebarHint: '侧栏和搜索合并同一对话的分支，所有版本仍可在版本树中查看和切换。重命名该入口会同时重命名所有版本。',
+        openVersionLabel: '打开对话时进入',
+        openVersion_recent: '最近活跃的版本',
+        openVersion_last: '上次查看的版本',
+        openVersion_root: '原始对话',
+        openVersionHint_recent: '打开对话时进入最近有活动的版本，与 DeepSeek 回到最新分支的方式一致。需要你处理的版本（待审批或未读回复）或搜索命中的版本仍会优先打开。',
+        openVersionHint_last: '打开对话时回到你在此浏览器中上次查看的版本。需要你处理的版本（待审批或未读回复）或搜索命中的版本仍会优先打开。',
+        openVersionHint_root: '打开对话时总是进入原始对话。需要你处理的版本（待审批或未读回复）或搜索命中的版本仍会优先打开。',
         stopOnEditLabel: '编辑时中止正在生成的回复',
         stopOnEditHint: '编辑或重试时，先取消该会话中所有仍在生成的回复（包括其它版本）再分支，避免被取代的回答继续消耗额度；同时允许在回复过程中直接编辑。关闭后它们会继续跑完。',
+        contextTooLong: '这条消息连同之前的对话约 {tokens} token，超过模型 {window} token 的上下文窗口，新版本将无法回复。请编辑或重试更早的消息。',
         previewUser: '把这段话改写得更简洁一些。',
       },
       ru: {
@@ -1263,12 +1389,18 @@ return {
         styleDesc_claude: 'Повторить, редактировать и копировать под пузырём, появляются при наведении. «Отмена» и «Сохранить» под редактором.',
         deletedVersion: 'Удалённая версия',
         archivedTag: 'В архиве',
-        rememberPathLabel: 'Запоминать версию, которую я смотрел',
         foldSidebarLabel: 'Объединять версии в одну строку боковой панели',
-        foldSidebarHint: 'Показывать исходный разговор в списке и поиске, сохраняя все ветки в дереве версий.',
-        rememberPathHint: 'При открытии разговора возвращаться к последней открытой ветке, а не к исходной. Выключено — всегда открывается первая версия.',
+        foldSidebarHint: 'Показывать исходный разговор в списке и поиске, сохраняя все ветки в дереве версий. Переименование строки переименовывает все версии.',
+        openVersionLabel: 'Открывать разговор на',
+        openVersion_recent: 'Последней активной версии',
+        openVersion_last: 'Последней просмотренной версии',
+        openVersion_root: 'Исходной версии',
+        openVersionHint_recent: 'Разговор открывается на версии с самой свежей активностью — так DeepSeek возвращается к новейшей ветке. Версия, которая ждёт вас (подтверждение или непрочитанный ответ), или версия из результата поиска по-прежнему открывается первой.',
+        openVersionHint_last: 'Разговор открывается на версии, которую вы последней смотрели в этом браузере. Версия, которая ждёт вас (подтверждение или непрочитанный ответ), или версия из результата поиска по-прежнему открывается первой.',
+        openVersionHint_root: 'Разговор всегда открывается на исходной версии. Версия, которая ждёт вас (подтверждение или непрочитанный ответ), или версия из результата поиска по-прежнему открывается первой.',
         stopOnEditLabel: 'Останавливать текущий ответ при редактировании',
         stopOnEditHint: 'При редактировании или повторе отменить все ещё генерирующиеся ответы в этом разговоре, включая другие версии, прежде чем создавать ветку. Это же позволяет редактировать во время ответа. Выключено — они продолжают генерироваться.',
+        contextTooLong: 'Это сообщение вместе с предыдущим разговором занимает около {tokens} токенов — больше окна контекста модели ({window} токенов), поэтому новая версия не сможет ответить. Отредактируйте или повторите более раннее сообщение.',
         previewUser: 'Перепиши этот абзац короче.',
       },
     };
@@ -1325,13 +1457,22 @@ return {
         }));
     }
 
+    /** Editor text for a failed edit or retry; known refusals are localized. */
+    function operationError(e) {
+      if (e && e.code === 'context-window') {
+        const n = function (value) { return Number(value).toLocaleString(); };
+        return t('contextTooLong', { tokens: n(e.tokens), window: n(e.window) });
+      }
+      return String(e && e.message || e);
+    }
+
     /** Ring beneath a bubble: ‹ i/m › switching whole version sessions. */
     function VersionRing(props) {
       const ring = props.ring;
       if (!ring) return null;
       const go = function (delta) {
         const next = ring.alternatives[ring.index + delta];
-        if (next) openVersionTarget(navigation, next);
+        if (next) openChosenVersion(navigation, props.versions || ring.alternatives, next);
       };
       return React.createElement('div', { className: 'mtx-ring' },
         React.createElement('button', {
@@ -1435,42 +1576,58 @@ return {
       const tree = useTree(sessionId);
       const ring = typeof turn === 'number' ? ringFor(tree && tree.versions, sessionId, turn) : null;
 
-      // Remember which branch of this family is open, and restore it when we
-      // land back on the family root. Runs per bubble, so every step is either
-      // idempotent or guarded — see activePathStore.
+      // Remember which branch of this family is open, and when we land back on
+      // the family root, open the version the "open a conversation at" choice
+      // names. Runs per bubble, so every step is either idempotent or guarded
+      // — see activePathStore.
       const versions = tree && tree.versions;
       const prefs = usePrefs();
       React.useEffect(function () {
-        if (!prefs.rememberPath) return;
+        const mode = prefs.openVersion;
+        if (mode === 'root') return;
         if (!versions || sessionId === undefined) return;
         const root = rootOf(versions, sessionId);
         if (!root) return;
         if (sessionId !== root) {
-          // Arrived at a branch: that is now the remembered view, and any
-          // restore we kicked off has landed.
+          // Arrived at a branch: any restore we kicked off has landed, and in
+          // "last viewed" mode it is now the remembered view.
           pendingRestore.delete(root);
-          activePathStore.set(root, sessionId);
+          if (mode === 'last') activePathStore.set(root, sessionId);
           return;
         }
         // On the root. Don't record while a restore we triggered is still in
         // flight, or we would overwrite the target with the root we are leaving.
         if (pendingRestore.has(root)) return;
-        const remembered = activePathStore.get(root);
-        if (!remembered || remembered === root) return;
-        if (restoredFamilies.has(root)) {
-          // Already restored once this page load and the user walked back to
-          // the root deliberately — honour that as the new selection.
-          activePathStore.set(root, root);
-          return;
+        let targetId;
+        if (mode === 'last') {
+          const remembered = activePathStore.get(root);
+          if (!remembered || remembered === root) return;
+          if (restoredFamilies.has(root)) {
+            // Already restored once this page load and the user walked back to
+            // the root deliberately — honour that as the new selection.
+            activePathStore.set(root, root);
+            return;
+          }
+          targetId = remembered;
+        } else {
+          // Decide once, on arrival: activity elsewhere in the family must
+          // never pull a reader away from the original while it is open.
+          if (restoredFamilies.has(root)) return;
+          restoredFamilies.add(root);
+          const byId = sessions.list.getSnapshot().byId || {};
+          targetId = recentVersion(versions.filter(function (v) {
+            return !v.deleted && !v.archived;
+          }).map(function (v) { return v.sessionId; }), byId);
+          if (!targetId || targetId === root) return;
         }
         // Never chase a branch that no longer exists (a deleted branch may
         // still appear here as a non-openable ghost).
-        const target = versions.find(function (v) { return v.sessionId === remembered; });
+        const target = versions.find(function (v) { return v.sessionId === targetId; });
         if (!target || target.deleted || target.archived) return;
         restoredFamilies.add(root);
         pendingRestore.add(root);
         openVersionTarget(navigation, target);
-      }, [versions, sessionId, navigation, prefs.rememberPath]);
+      }, [versions, sessionId, navigation, prefs.openVersion]);
 
       const [editing, setEditing] = React.useState(false);
       const [draft, setDraft] = React.useState('');
@@ -1525,7 +1682,7 @@ return {
           setEditing(false);
           openWhenListed(navigation, result.sessionId);
         } catch (e) {
-          setError(String(e && e.message || e));
+          setError(operationError(e));
         }
         setBusy(false);
       }
@@ -1556,7 +1713,7 @@ return {
           treeStore.load(result.sessionId);
           openWhenListed(navigation, result.sessionId);
         } catch (e) {
-          setError(String(e && e.message || e));
+          setError(operationError(e));
         }
         setBusy(false);
       }
@@ -1626,7 +1783,7 @@ return {
         // The controls sit under the bubble in all three references. Which
         // ones exist, and whether they wait for hover, is what differs.
         React.createElement('div', { className: 'mtx-actions' },
-          React.createElement(VersionRing, { ring: ring }),
+          React.createElement(VersionRing, { ring: ring, versions: versions }),
           React.createElement('button', {
             type: 'button', className: 'mtx-act', 'data-act': 'retry',
             title: t('retry'), disabled: !canEdit || busy, onClick: retry,
@@ -1805,7 +1962,7 @@ return {
         if (!node || node.deleted || !sessions) return;
         const v = versions.find(function (item) { return item.sessionId === node.sessionId; });
         if (!v) return;
-        openVersionTarget(navigation, v);
+        openChosenVersion(navigation, versions, v);
         showChat();
         if (typeof node.turn === 'number' && node.turn > 0) flashTurn(node.sessionId, node.turn, 45);
       }
@@ -1974,12 +2131,18 @@ return {
           checked: prefs.foldSidebar,
           onChange: function (e) { prefsStore.set({ foldSidebar: e.target.checked }); },
         }),
-        React.createElement(Toggle, {
-          label: t('rememberPathLabel'),
-          hint: t('rememberPathHint'),
-          checked: prefs.rememberPath,
-          onChange: function (e) { prefsStore.set({ rememberPath: e.target.checked }); },
-        }),
+        React.createElement('div', { className: 'mtx-set-row' },
+          React.createElement('span', { className: 'mtx-set-label' }, t('openVersionLabel')),
+          React.createElement('select', {
+            className: 'mtx-select', value: prefs.openVersion, 'aria-label': t('openVersionLabel'),
+            onChange: function (e) { prefsStore.set({ openVersion: e.target.value }); },
+          },
+            OPEN_VERSIONS.map(function (mode) {
+              return React.createElement('option', { key: mode, value: mode }, t('openVersion_' + mode));
+            })
+          )
+        ),
+        React.createElement('div', { className: 'mtx-set-hint' }, t('openVersionHint_' + prefs.openVersion)),
         React.createElement(Toggle, {
           label: t('stopOnEditLabel'),
           hint: t('stopOnEditHint'),

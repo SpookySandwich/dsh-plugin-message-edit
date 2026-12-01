@@ -18,8 +18,9 @@ async function mount(t, content, renderMessageImages, options = {}) {
     url: 'https://message-edit.test/',
   });
   dom.window.localStorage.setItem('dsh-plugin-message-tree:style', options.style ?? 'chatgpt');
+  if (options.prefs) dom.window.localStorage.setItem('dsh-plugin-message-tree:prefs', JSON.stringify(options.prefs));
   if (options.activePath) dom.window.localStorage.setItem('dsh-plugin-message-tree:active-path', JSON.stringify(options.activePath));
-  dom.window.fetch = async () => ({ ok: true, json: async () => ({ versions: options.versions ?? [] }) });
+  dom.window.fetch = options.fetch ?? (async () => ({ ok: true, json: async () => ({ versions: options.versions ?? [] }) }));
   const previous = new Map();
   const browserErrors = [];
   dom.window.addEventListener('error', event => browserErrors.push(event.error || event.message));
@@ -69,7 +70,7 @@ async function mount(t, content, renderMessageImages, options = {}) {
   plugin.apply({
     get(name) { return name === 'slots' ? slots : name === 'sessions' ? {
       list: { subscribe: () => () => {}, getSnapshot: () => ({ byId: Object.fromEntries(
-        ['session-test', ...(options.versions ?? []).map(version => version.sessionId)].map(id => [id, { id }])) }) },
+        ['session-test', ...(options.versions ?? []).map(version => version.sessionId)].map(id => [id, { id, ...options.rows?.[id] }])) }) },
     } : name === 'uiWorkspace' ? { openSession: options.open ?? (() => {}) } : name === 'locale' ? options.locale : undefined; },
     effect(fn) { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose); },
   });
@@ -125,6 +126,61 @@ test('reopening an original never unarchives its remembered child implicitly', a
     versions: [{ sessionId: 'session-test' }, { sessionId: 'archived-child', parentSessionId: 'session-test', archived: true }],
   });
   assert.deepEqual(opened, []);
+});
+
+// A family: the original (this session) and one newer version of turn 1.
+const family = [
+  { sessionId: 'session-test', createdAt: 1, turns: [{ turn: 1, text: 'Original', time: 1 }] },
+  { sessionId: 'newer', parentSessionId: 'session-test', targetTurn: 1, operation: 'edit', createdAt: 2, turns: [{ turn: 1, text: 'Edited', time: 2 }] },
+  { sessionId: 'older', parentSessionId: 'session-test', targetTurn: 1, operation: 'edit', createdAt: 3, turns: [{ turn: 1, text: 'Other', time: 3 }] },
+];
+const activity = { 'session-test': { updatedAt: 10 }, newer: { updatedAt: 50 }, older: { updatedAt: 20 } };
+
+test('opening the original follows the open-a-conversation choice', async t => {
+  for (const [prefs, expected] of [
+    [{ openVersion: 'recent' }, ['newer']],
+    [undefined, ['newer']],
+    [{ rememberPath: true }, ['older']],
+    [{ openVersion: 'last' }, ['older']],
+    [{ rememberPath: false }, []],
+    [{ openVersion: 'root' }, []],
+  ]) {
+    const opened = [];
+    await t.test(JSON.stringify(prefs ?? 'default'), async t => {
+      await mount(t, [text('Original')], gallery([]), { prefs, versions: family, rows: activity,
+        activePath: { 'session-test': 'older' }, open: id => opened.push(id) });
+      assert.deepEqual(opened, expected);
+    });
+  }
+});
+
+test('most recent decides once on arrival and never pulls a reader away later', async t => {
+  const opened = [];
+  const controls = {};
+  const rows = { ...activity, newer: { updatedAt: 5 } };
+  await mount(t, [text('Original')], gallery([]), { prefs: { openVersion: 'recent' }, versions: family, rows, controls,
+    open: id => opened.push(id) });
+  assert.deepEqual(opened, ['older']);
+  // Back on the original after that restore, newer activity elsewhere changes nothing.
+  rows.newer.updatedAt = 99;
+  await controls.render({ node: { data: { content: [text('Original')], seq: 2 }, location: { turn: { turn: 1 } } } });
+  assert.deepEqual(opened, ['older']);
+});
+
+test('paging back to the original with the version ring is never bounced to another version', async t => {
+  for (const openVersion of ['recent', 'last']) {
+    await t.test(openVersion, async t => {
+      const opened = [];
+      const controls = {};
+      const doc = await mount(t, [text('Edited')], gallery([]), { prefs: { openVersion }, versions: family, rows: activity, controls,
+        activePath: { 'session-test': 'newer' }, open: id => opened.push(id), props: { sessionId: 'newer' } });
+      assert.equal(doc.querySelector('.mtx-ring span').textContent, '2/3');
+      await act(async () => doc.querySelector('.mtx-ring button').click());
+      assert.deepEqual(opened, ['session-test']);
+      await controls.render({ sessionId: 'session-test', node: { data: { content: [text('Original')], seq: 2 }, location: { turn: { turn: 1 } } } });
+      assert.deepEqual(opened, ['session-test'], 'the original the user paged to stays open');
+    });
+  }
 });
 
 test('native Quote and context-menu selection source is the message text, not its controls', async t => {
@@ -297,6 +353,39 @@ test('Russian native-factory fallback and edit/cancel preserve images and transl
   assert.equal(doc.querySelector('.mtx-img').textContent, 'Изображений сохранено как есть: 2');
   await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === 'Отмена').click());
   assert.ok(doc.querySelector('.mtx-native-images img'));
+});
+
+// The host refuses a version whose first request cannot fit the model window.
+function refusingFetch(posts) {
+  return async (url, init) => {
+    if (init?.method !== 'POST') return { ok: true, json: async () => ({ versions: [] }) };
+    posts.push(JSON.parse(init.body));
+    return { ok: false, status: 409, json: async () => ({ error: '这条消息连同之前的对话约 101174 token，超过模型 80000 token 的上下文窗口',
+      code: 'context-window', tokens: 101174, window: 80000 }) };
+  };
+}
+
+test('a context-window refusal is explained in the editor in the user\'s language and keeps the draft', async t => {
+  const posts = [];
+  const doc = await mount(t, [text('Late question')], undefined, { locale: createLocale(['zh']), fetch: refusingFetch(posts) });
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  const area = doc.querySelector('textarea');
+  await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === '发送').click());
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].action, 'edit');
+  assert.equal(doc.querySelector('.mtx-error').textContent,
+    `这条消息连同之前的对话约 ${(101174).toLocaleString()} token，超过模型 ${(80000).toLocaleString()} token 的上下文窗口，新版本将无法回复。请编辑或重试更早的消息。`);
+  assert.equal(doc.querySelector('textarea'), area, 'The editor stays open with the draft');
+  assert.equal(area.value, 'Late question');
+});
+
+test('a context-window refusal of a retry is explained under the message', async t => {
+  const posts = [];
+  const doc = await mount(t, [text('Late question')], undefined, { style: 'claude', locale: createLocale(['ru']), fetch: refusingFetch(posts) });
+  await act(async () => doc.querySelector('[data-act="retry"]').click());
+  assert.deepEqual(posts.map(post => post.action), ['retry']);
+  assert.match(doc.querySelector('.mtx-error').textContent, /^Это сообщение вместе с предыдущим разговором занимает около .+ токенов/);
+  assert.ok(doc.querySelector('.mtx-error').textContent.includes((80000).toLocaleString()));
 });
 
 test('Russian image retention fallback works when no image renderer is supplied', async t => {

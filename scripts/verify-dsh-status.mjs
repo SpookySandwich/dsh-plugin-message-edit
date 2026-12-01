@@ -31,7 +31,8 @@ async function prefs(fold, remember) {
   await page.getByRole('menuitem', { name: /Settings/ }).click();
   await page.getByRole('button', { name: 'Message Edit', exact: true }).click();
   await page.getByRole('checkbox', { name: 'Group versions into one sidebar entry' }).setChecked(fold);
-  await page.getByRole('checkbox', { name: 'Remember the version I was viewing' }).setChecked(remember);
+  // remember: the version I last viewed; otherwise the original.
+  await page.getByRole('combobox', { name: 'Open a conversation at', exact: true }).selectOption(remember ? 'last' : 'root');
   await page.getByRole('button', { name: 'Close', exact: true }).click();
 }
 async function edit(text) {
@@ -82,7 +83,7 @@ try {
     await row(target).getByText(/^(Completed|Unread)$/).waitFor({ state: 'hidden' });
     await check(`completion leads to source and native read clears it: ${label}`, { ...observed, after: await status(child) });
   }
-  if (['0.2.3-alpha.1', '0.2.3-alpha.2'].includes(evidence.host)) {
+  if (['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(evidence.host)) {
     await prefs(true, false);
     for (const id of [root, child, sibling, other]) await open(id);
     const failure = await page.request.post(origin + '/qa/followup', { data: { sessionId: child, text: 'QA_FAILED_COMPLETION' } });

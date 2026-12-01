@@ -62,23 +62,32 @@ fresh checkout before running tests (Node 22.19+ or Node 24; official DSH `0.2.2
   full DSH integration tests.
 - `test/client-locale.test.mjs`: exercises the generated client against the
   published `@deepseek-ai/dsh-client-locale` runtime (`test/fixtures/locale-runtime.mjs`),
-  checking 39-key parity, placeholder parity, Russian lookup and interpolation,
+  checking 45-key parity, placeholder parity, Russian lookup and interpolation,
   language-catalog registration (`Русский`), `ru-RU` browser detection,
   English fallback, preloaded language-pack respect, and disposal cleanup.
 - `test/client-registration.test.mjs`: checks module dependencies and visible
   failures when services or registrations are unavailable.
 - `test/client-sidebar.test.mjs`: checks opt-in sidebar grouping, nested/orphan
   lineage, immutable catalog projections, selected/running and subagent activity
-  state, actionable status priority (`approval`/`plan-review`/`question` and
-  unread completion), remembered version navigation, archive-filter search
+  state, side conversations kept out of families, the grouped row staying
+  selected while a subagent or side conversation of a hidden version is open,
+  actionable status priority
+  (`approval`/`plan-review`/`question` and unread completion), the three
+  open-a-conversation modes and migration from the former remember switch,
+  family renames through the native rename dialog, archive-filter search
   deduplication and target routing, and restoration on plugin unload.
 - `test/session-record.test.mjs` and `test/host-compatibility.test.mjs`: cover
   legacy/current session shapes, live/resumed edit requests, retained images,
-  retry ancestry, nested version markers, and cache invalidation.
+  retry ancestry, nested version markers, cache invalidation, refusing a version
+  whose history and prompt exceed the model window (with compaction before and
+  inside the edited turn) while allowing one below it whatever output the
+  request reserves, checking that before stop-on-edit cancels anything, side
+  and subagent sessions outside version families,
+  and carrying a user rename into new versions.
 
 GitHub Actions runs these checks for pull requests and branch pushes, on
 Linux (Node 22 and 24) and Windows (Node 22), plus official DSH host acceptance
-(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, and `0.2.3-alpha.2` on Linux and Windows with Node `^24.22.3`). It also runs:
+(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, `0.2.3-alpha.2`, and `0.2.3-alpha.3` on Linux and Windows with Node `^24.22.3`; both alphas also run the SQLite store). It also runs:
 
 ```bash
 npm run check:package
@@ -106,7 +115,7 @@ To add new tests, edit [`test/tree.test.mjs`](file:///D:/dsh-plugin-message-edit
 
 `test/fixtures/dsh-acceptance.mjs` is an offline model adapter and live/cold
 session fixture for the official hosts in the CI matrix above and `0.2.3-alpha.1`.
-DSH `0.2.3-alpha.2` requires Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
+DSH `0.2.3-alpha.2` and `0.2.3-alpha.3` require Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
 hosts and `0.2.3-alpha.1` require Node `>=24.9.0`. Earlier hosts support Node
 `22.19+` or Node `24`. Build `0.2.3-alpha.1` from its tag because its npm package
 fails at startup. Mount the fixture only in a new temporary home whose name
