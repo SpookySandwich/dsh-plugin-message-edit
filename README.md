@@ -4,7 +4,7 @@
 
 改掉之前发过的问题，[DSH](https://github.com/deepseek-ai/deepseek-harness) 会从那一轮重新回答。原来的对话也会保留。
 
-![修改已发送的消息，再切换版本](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/demo-zh.gif?raw=1)
+![修改已发送的消息，再切换版本](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/demo-zh.gif)
 
 ## 安装
 
@@ -16,7 +16,7 @@ dsh plugin --profile web add dsh-plugin-message-edit
 
 把鼠标移到消息上，点铅笔修改。用 `‹ 2/2 ›` 切换版本，或打开 **版本** 查看所有分支。
 
-![版本树](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/tree-demo.png?raw=1)
+![版本树](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/tree-demo.png)
 
 在 **设置 → 消息编辑** 里，可以把同一对话的多个版本合并成一个侧栏入口。
 
