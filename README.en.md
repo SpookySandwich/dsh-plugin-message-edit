@@ -4,7 +4,7 @@
 
 Edit an earlier message in [DSH](https://github.com/deepseek-ai/deepseek-harness) to get a new reply. You can switch back to the original conversation at any time.
 
-![Changing sunset to sunrise and switching back to the original reply](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/demo.gif)
+![Editing a message and switching between replies](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/demo.gif?raw=1)
 
 ## Install
 
@@ -14,7 +14,9 @@ dsh plugin --profile web add dsh-plugin-message-edit
 
 For DSH Desktop, replace `web` with `desktop`. Restart DSH after installation.
 
-Hover over a message and click the pencil. Use `‹ 2/2 ›` to switch replies, or open **Versions** to see the [whole tree](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/tree-demo.png).
+Hover over a message and click the pencil. Use `‹ 2/2 ›` to switch replies, or open **Versions** to see all branches.
+
+![Version tree](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/master/assets/tree-demo.png?raw=1)
 
 You can group all versions into one sidebar entry under **Settings → Message Edit**.
 
