@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-message-edit",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Edit an earlier message in DeepSeek Harness and switch between the original conversation and your edits.",
   "type": "module",
   "main": "lib/index.js",
