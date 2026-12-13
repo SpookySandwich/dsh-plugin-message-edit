@@ -84,6 +84,13 @@ export async function launchQA(name) {
   }
 }
 
+// Close the Settings window. From DSH 0.3.0-rc.1 another panel's Close button
+// can share the page, so prefer the one inside the dialog.
+export async function closeSettings(page) {
+  const own = page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true });
+  await (await own.count() > 0 ? own.last() : page.getByRole('button', { name: 'Close', exact: true })).click();
+}
+
 export async function settleTree(page) {
   await page.locator('.mtx-card').first().waitFor();
   await page.evaluate(() => new Promise((resolve, reject) => {

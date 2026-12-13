@@ -289,6 +289,19 @@ check('turn 2 of A hangs off A#t1', tree2.find((n) => n.id === 'A#t2')?.parentId
 // Scenario 3: Empty versions
 check('empty versions produces empty tree', buildTurnTree([], 'A'), []);
 
+// Scenario 4 (#17): an edit that left only images keeps its empty text and carries its image count.
+const imageVersions = [
+  { sessionId: 'A', createdAt: 0, turns: [{ turn: 1, text: 'With images', images: 2, time: 1 }] },
+  { sessionId: 'B', parentSessionId: 'A', targetTurn: 1, operation: 'edit', before: 'With images', after: '', createdAt: 2,
+    turns: [{ turn: 1, text: '', images: 1, time: 2 }] },
+  { sessionId: 'C', parentSessionId: 'A', targetTurn: 1, operation: 'edit', before: 'With images', after: '', createdAt: 3 },
+];
+const tree3 = buildTurnTree(imageVersions, 'B');
+const card = id => { const n = tree3.find((candidate) => candidate.id === id); return n && [n.text, n.images]; };
+check('the original turn keeps its text and image count', card('A#t1'), ['With images', 2]);
+check('an image-only edit shows no deleted text, only its image', card('B#t1'), ['', 1]);
+check('an image-only edit not yet loaded shows no deleted text', card('C#t1'), ['', 0]);
+
 console.log(`
 ${failed === 0 ? 'all passed' : failed + ' failed'}`);
 process.exit(failed === 0 ? 0 : 1);

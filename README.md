@@ -14,7 +14,7 @@ dsh plugin --profile web add dsh-plugin-message-edit
 
 桌面版把 `web` 换成 `desktop`。安装后重启 DSH。
 
-把鼠标移到消息上，点铅笔修改。用 `‹ 2/2 ›` 切换版本，或打开 **版本** 查看所有分支。
+把鼠标移到消息上，点铅笔修改。修改时也可以移除或添加图片。用 `‹ 2/2 ›` 切换版本，或打开 **版本** 查看所有分支。
 
 ![版本树](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/tree-demo.png)
 

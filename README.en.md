@@ -14,7 +14,7 @@ dsh plugin --profile web add dsh-plugin-message-edit
 
 For DSH Desktop, replace `web` with `desktop`. Restart DSH after installation.
 
-Hover over a message and click the pencil. Use `‹ 2/2 ›` to switch replies, or open **Versions** to see all branches.
+Hover over a message and click the pencil. While editing, you can also remove or add images. Use `‹ 2/2 ›` to switch replies, or open **Versions** to see all branches.
 
 ![Version tree](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/tree-demo.png)
 

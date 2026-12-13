@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA } from './browser-qa-utils.mjs';
+import { launchQA, closeSettings } from './browser-qa-utils.mjs';
 
 const name = process.env.DSH_QA_PHASE || 'status';
 const qa = await launchQA(name);
@@ -33,7 +33,7 @@ async function prefs(fold, remember) {
   await page.getByRole('checkbox', { name: 'Group versions into one sidebar entry' }).setChecked(fold);
   // remember: the version I last viewed; otherwise the original.
   await page.getByRole('combobox', { name: 'Open a conversation at', exact: true }).selectOption(remember ? 'last' : 'root');
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await closeSettings(page);
 }
 async function edit(text) {
   await open(root);
@@ -83,7 +83,7 @@ try {
     await row(target).getByText(/^(Completed|Unread)$/).waitFor({ state: 'hidden' });
     await check(`completion leads to source and native read clears it: ${label}`, { ...observed, after: await status(child) });
   }
-  if (['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(evidence.host)) {
+  if (['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-rc.1'].includes(evidence.host)) {
     await prefs(true, false);
     for (const id of [root, child, sibling, other]) await open(id);
     const failure = await page.request.post(origin + '/qa/followup', { data: { sessionId: child, text: 'QA_FAILED_COMPLETION' } });

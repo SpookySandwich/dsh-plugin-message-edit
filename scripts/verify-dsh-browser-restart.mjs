@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA, settleTree } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
 
 const qa = await launchQA('sidebar-restart');
 const { page, out, origin } = qa;
@@ -39,7 +39,7 @@ async function settings() {
 }
 async function fold(value) {
   await settings(); await page.getByRole('checkbox', { name: 'Group versions into one sidebar entry' }).setChecked(value);
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await closeSettings(page);
 }
 async function post(path, body) {
   const response = await page.request.post(origin + path, { data: body });
@@ -100,7 +100,7 @@ try {
   await check('Versions card navigation selects original');
 
   await open(child); await settings(); await page.locator('.mtx-set select').first().selectOption('claude');
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await closeSettings(page);
   const retryResponse = page.waitForResponse(r => r.url().endsWith('/message-tree') && r.request().method() === 'POST');
   await page.getByRole('button', { name: 'Retry this turn', exact: true }).first().click();
   retry = await (await retryResponse).json(); assert.ok(retry.sessionId); family.retry = retry.sessionId;
@@ -209,7 +209,7 @@ try {
     await check(`400px ${lang} settings controls fit`, { controls });
   }
   await page.evaluate(() => window.__qa.ctx.get('locale').setLocale('en'));
-  await page.setViewportSize({ width: 1360, height: 900 }); await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.setViewportSize({ width: 1360, height: 900 }); await closeSettings(page);
   await open(nested); await page.getByRole('tab', { name: 'Versions', exact: true }).click(); await settleTree(page);
   await page.screenshot({ path: join(out, 'final-versions-wide.png') });
   await writeFile(join(out, 'family.json'), JSON.stringify(family, null, 2));

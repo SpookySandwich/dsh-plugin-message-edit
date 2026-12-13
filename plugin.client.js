@@ -799,6 +799,7 @@ async function mutate(operation) {
     const error = new Error(body.error || ('HTTP ' + res.status));
     // Refusals the editor can explain in the user's language.
     if (body.code === 'context-window') Object.assign(error, { code: body.code, tokens: body.tokens, window: body.window });
+    if (body.code === 'attachment') Object.assign(error, { code: body.code, reason: body.reason, limit: body.limit });
     throw error;
   }
   return body;
@@ -848,6 +849,49 @@ function attachmentParts(content) {
   return out;
 }
 
+/** Content indices of the images and files a message carries: what the editor keeps or removes. */
+function attachmentIndices(content) {
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
+    if (block && block.attachment && (block.type === 'image' || block.type === 'file')) out.push(i);
+  }
+  return out;
+}
+
+// The image types DSH's composer accepts; the host checks them again.
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+let addedImageSeq = 0;
+
+function isImageFile(file) {
+  return !!file && IMAGE_TYPES.indexOf(file.type) !== -1;
+}
+
+/** One added image in the form DSH's composer sends: canonical base64 of its bytes. */
+function encodeImage(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new (realGlobal().FileReader)();
+    reader.onload = function () {
+      const url = String(reader.result);
+      resolve({ type: 'image', mediaType: file.type, data: url.slice(url.indexOf(',') + 1),
+        ...(file.name ? { name: file.name } : {}) });
+    };
+    reader.onerror = function () { reject(reader.error || new Error('The image could not be read.')); };
+    reader.readAsDataURL(file);
+  });
+}
+
+function previewUrl(file) {
+  const g = realGlobal();
+  try { return g && g.URL && typeof g.URL.createObjectURL === 'function' ? g.URL.createObjectURL(file) : null; } catch (e) { return null; }
+}
+
+function revokePreview(url) {
+  const g = realGlobal();
+  try { if (url && g && g.URL && typeof g.URL.revokeObjectURL === 'function') g.URL.revokeObjectURL(url); } catch (e) {}
+}
+
 function clip(text, max) {
   const t = String(text).replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
@@ -868,6 +912,14 @@ function timeLabel(ms) {
 const CARD_W = 176;
 const SLOT_X = 206;
 const SLOT_Y = 132;
+
+/**
+ * The prompt text a version sent at its fork: an edit's own text, even when the
+ * edit left only images, else the retried original.
+ */
+function versionText(v) {
+  return typeof v.after === 'string' ? v.after : (v.before || '');
+}
 
 /**
  * Project conversation family versions into a turn-level branching tree.
@@ -940,6 +992,7 @@ function buildTurnTree(versions, currentSessionId) {
           parentId: parentId,
           time: t.time || v.createdAt,
           text: t.text || '',
+          images: t.images || 0,
           current: isCurrentSession,
           onCurrentPath: false,
           deleted: !!v.deleted,
@@ -961,7 +1014,8 @@ function buildTurnTree(versions, currentSessionId) {
           turn: targetTurn,
           parentId: parentId,
           operation: v.operation || 'edit',
-          text: v.after || v.before || '',
+          text: versionText(v),
+          images: 0,
           time: v.createdAt || 0,
           current: isCurrentSession,
           onCurrentPath: false,
@@ -983,7 +1037,9 @@ function buildTurnTree(versions, currentSessionId) {
             turn: turnNum,
             parentId: parentId,
             operation: isForkTurn ? v.operation : undefined,
-            text: t.text || (isForkTurn ? (v.after || v.before || '') : ''),
+            // A prompt of images alone has no text to fall back from.
+            text: t.text || (isForkTurn && !t.images ? versionText(v) : ''),
+            images: t.images || 0,
             time: t.time || v.createdAt,
             current: isCurrentSession,
             onCurrentPath: false,
@@ -1133,6 +1189,18 @@ const CSS = [
   '.mtx-editor{width:min(85%,720px);background:var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14));border-radius:16px;padding:12px 16px;display:flex;flex-direction:column;gap:10px}',
   '.mtx-textarea{width:100%;min-height:72px;resize:vertical;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:15px;line-height:26px}',
   '.mtx-editor-actions{display:flex;justify-content:flex-end;gap:8px}',
+  // Attachments being edited sit above the text, as the bubble shows them; the
+  // add-image control sits at the left of the bottom row in every style.
+  '.mtx-editor-bar{display:flex;align-items:center;justify-content:space-between;gap:8px}',
+  '.mtx-chips{display:flex;flex-wrap:wrap;gap:8px}',
+  '.mtx-chip{position:relative;flex:none;width:64px;height:64px;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--dsw-alias-label-tertiary,#888) 16%,transparent);color:var(--dsw-alias-label-secondary,#888)}',
+  '.mtx-chip[data-kind=file]{width:auto;max-width:220px;height:40px;padding:0 30px 0 12px;font-size:12px}',
+  '.mtx-chip img{display:block;width:100%;height:100%;object-fit:cover}',
+  '.mtx-chip-name{min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;padding:0 6px}',
+  '.mtx-chip-x{position:absolute;top:4px;right:4px;width:20px;height:20px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;font-size:13px;line-height:1;cursor:pointer}',
+  '.mtx-chip[data-kind=file] .mtx-chip-x{top:10px}',
+  '.mtx-chip-x:hover{background:rgba(0,0,0,.8)}',
+  '.mtx-chip-x[disabled]{opacity:.5;cursor:default}',
   '.mtx-btn{padding:6px 16px;border-radius:999px;border:1px solid var(--dsw-alias-border-secondary,rgba(128,128,128,.3));background:transparent;font:inherit;font-size:13px;color:var(--dsw-alias-label-primary);cursor:pointer}',
   '.mtx-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}',
   '.mtx-btn[data-primary]{background:var(--dsw-alias-accent-primary,#4b8dff);border-color:transparent;color:#fff}',
@@ -1308,6 +1376,13 @@ return {
         stopOnEditHint: 'Editing or retrying cancels every reply still being generated in this conversation before branching, including other versions, so no superseded answer keeps spending tokens. This also lets you edit mid-reply. Off leaves them running.',
         contextTooLong: 'This message and the conversation before it come to about {tokens} tokens, more than the model\'s {window}-token context window, so a new version could not reply. Edit or retry an earlier message instead.',
         previewUser: 'Rewrite this paragraph to be more concise.',
+        addImages: 'Add images',
+        removeAttachment: 'Remove',
+        imageTooMany: 'A message can carry at most {count} images.',
+        imageTooLarge: 'An image is too large to send. Use a smaller one.',
+        imageType: 'Only PNG, JPEG, WebP or GIF images that open correctly can be added.',
+        imageModel: 'This conversation\'s model does not accept images.',
+        imageTurn: '{count} image(s)',
       },
       zh: {
         view: '版本',
@@ -1355,6 +1430,13 @@ return {
         stopOnEditHint: '编辑或重试时，先取消该会话中所有仍在生成的回复（包括其它版本）再分支，避免被取代的回答继续消耗额度；同时允许在回复过程中直接编辑。关闭后它们会继续跑完。',
         contextTooLong: '这条消息连同之前的对话约 {tokens} token，超过模型 {window} token 的上下文窗口，新版本将无法回复。请编辑或重试更早的消息。',
         previewUser: '把这段话改写得更简洁一些。',
+        addImages: '添加图片',
+        removeAttachment: '移除',
+        imageTooMany: '一条消息最多可带 {count} 张图片。',
+        imageTooLarge: '图片太大，无法发送。请换一张更小的图片。',
+        imageType: '只能添加能正常打开的 PNG、JPEG、WebP 或 GIF 图片。',
+        imageModel: '此对话的模型不支持图片输入。',
+        imageTurn: '{count} 张图片',
       },
       ru: {
         view: 'Версии',
@@ -1402,6 +1484,13 @@ return {
         stopOnEditHint: 'При редактировании или повторе отменить все ещё генерирующиеся ответы в этом разговоре, включая другие версии, прежде чем создавать ветку. Это же позволяет редактировать во время ответа. Выключено — они продолжают генерироваться.',
         contextTooLong: 'Это сообщение вместе с предыдущим разговором занимает около {tokens} токенов — больше окна контекста модели ({window} токенов), поэтому новая версия не сможет ответить. Отредактируйте или повторите более раннее сообщение.',
         previewUser: 'Перепиши этот абзац короче.',
+        addImages: 'Добавить изображения',
+        removeAttachment: 'Удалить',
+        imageTooMany: 'Максимум изображений в одном сообщении: {count}.',
+        imageTooLarge: 'Изображение слишком большое для отправки. Выберите изображение поменьше.',
+        imageType: 'Добавить можно только изображения PNG, JPEG, WebP или GIF, которые открываются без ошибок.',
+        imageModel: 'Модель этого разговора не принимает изображения.',
+        imageTurn: 'Изображений: {count}',
       },
     };
     let t = function (key, params) {
@@ -1457,11 +1546,42 @@ return {
         }));
     }
 
+    function ImageIcon() {
+      return React.createElement('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        React.createElement('rect', {
+          x: 2.2, y: 2.8, width: 11.6, height: 10.4, rx: 2,
+          stroke: 'currentColor', strokeWidth: 1.3,
+        }),
+        React.createElement('circle', { cx: 5.9, cy: 6.4, r: 1.2, fill: 'currentColor' }),
+        React.createElement('path', {
+          d: 'M2.6 11.6l3.2-3 2.4 2.2 2.2-2 3 2.8',
+          stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round',
+        }));
+    }
+
     /** Editor text for a failed edit or retry; known refusals are localized. */
     function operationError(e) {
       if (e && e.code === 'context-window') {
         const n = function (value) { return Number(value).toLocaleString(); };
         return t('contextTooLong', { tokens: n(e.tokens), window: n(e.window) });
+      }
+      if (e && e.code === 'attachment') {
+        switch (e.reason) {
+          case 'TOO_MANY_IMAGES':
+            if (e.limit !== undefined && e.limit !== null) return t('imageTooMany', { count: e.limit });
+            break;
+          case 'IMAGE_TOO_LARGE':
+          case 'IMAGES_TOO_LARGE':
+          case 'IMAGE_TOO_MANY_PIXELS':
+          case 'IMAGE_DIMENSION_TOO_LARGE':
+            return t('imageTooLarge');
+          case 'UNSUPPORTED_IMAGE_TYPE':
+          case 'IMAGE_TYPE_MISMATCH':
+          case 'INVALID_IMAGE':
+            return t('imageType');
+          case 'MODEL_DOES_NOT_SUPPORT_IMAGES':
+            return t('imageModel');
+        }
       }
       return String(e && e.message || e);
     }
@@ -1487,7 +1607,11 @@ return {
       );
     }
 
-    function ImageThumb({ attachment, loadImage }) {
+    /**
+     * The URL DSH's loader gives one stored image: null while loading,
+     * { url: null } when unavailable. `fail` marks a URL that did not decode.
+     */
+    function useImageUrl(attachment, loadImage) {
       // Associate state with both inputs. A session switch can reuse a component
       // and an attachment while replacing the authorized loader; never show the
       // previous session's URL, even on the render before effect cleanup.
@@ -1510,6 +1634,11 @@ return {
         else Promise.resolve().then(function () { return loadImage(attachment); }).then(finish, function () { finish(null); });
         return function () { alive = false; };
       }, [attachment, loadImage]);
+      return { current, fail: function () { setResult({ attachment, loadImage, url: null }); } };
+    }
+
+    function ImageThumb({ attachment, loadImage }) {
+      const { current, fail } = useImageUrl(attachment, loadImage);
       const url = current && current.url;
       if (!url) return React.createElement('span', { className: 'mtx-img', role: 'status' },
         (attachment && attachment.name ? attachment.name + ': ' : '') + t(current ? 'imageUnavailable' : 'imageLoading'));
@@ -1518,8 +1647,33 @@ return {
         onClick: function () { const g = realGlobal(); if (g) g.open(url, '_blank', 'noopener,noreferrer'); },
       }, React.createElement('img', {
         src: url, alt: attachment.name || t('imageOpen'), loading: 'lazy',
-        onError: function () { setResult({ attachment, loadImage, url: null }); },
+        onError: fail,
       }));
+    }
+
+    /** A kept image in the editor: its thumbnail, or its name or an icon while there is none. */
+    function ChipImage({ attachment, loadImage }) {
+      const { current, fail } = useImageUrl(attachment, typeof loadImage === 'function' ? loadImage : undefined);
+      const url = current && current.url;
+      if (url) return React.createElement('img', { src: url, alt: attachment.name || '', onError: fail });
+      return attachment.name ? React.createElement('span', { className: 'mtx-chip-name' }, attachment.name) : ImageIcon();
+    }
+
+    /** An image added in the editor: its preview, or its name or an icon when that does not decode. */
+    function AddedImage({ url, name }) {
+      const [failed, setFailed] = React.useState(false);
+      if (url && !failed) return React.createElement('img', { src: url, alt: name, onError: function () { setFailed(true); } });
+      return name ? React.createElement('span', { className: 'mtx-chip-name' }, name) : ImageIcon();
+    }
+
+    /** One attachment of the message being edited, with its remove control. */
+    function AttachmentChip({ kind, title, busy, onRemove, children }) {
+      return React.createElement('div', { className: 'mtx-chip', 'data-kind': kind, title: title || undefined },
+        children,
+        React.createElement('button', {
+          type: 'button', className: 'mtx-chip-x', 'data-act': 'remove-attachment', disabled: busy,
+          title: t('removeAttachment'), 'aria-label': t('removeAttachment') + (title ? ' ' + title : ''), onClick: onRemove,
+        }, '×'));
     }
 
     function MessageAttachments({ attachments, images, count, loadImage, renderMessageImages, renderFactorySlot, sessionId }) {
@@ -1631,40 +1785,90 @@ return {
 
       const [editing, setEditing] = React.useState(false);
       const [draft, setDraft] = React.useState('');
+      // Content indices of the attachments still in the edit, and images added to it.
+      const [kept, setKept] = React.useState([]);
+      const [added, setAdded] = React.useState([]);
       const [busy, setBusy] = React.useState(false);
       const [error, setError] = React.useState(null);
       const [copied, setCopied] = React.useState(false);
+      const fileInput = React.useRef(null);
+      const addedRef = React.useRef(added);
+      addedRef.current = added;
+      // Previews of added images are object URLs: release them with the view.
+      React.useEffect(function () {
+        return function () { addedRef.current.forEach(function (item) { revokePreview(item.url); }); };
+      }, []);
 
       // Editing used to require an idle session, because forking calls
       // `runMaintenance`, which throws while a turn is live. With stopOnEdit the
       // host cancels that turn first, so editing mid-answer is allowed — and is
       // the point: it stops the superseded turn instead of leaving it streaming.
+      // A message of images alone is edited and retried like any other.
       const canEdit = (!running || prefs.stopOnEdit)
-        && sessionId !== undefined && typeof turn === 'number' && text !== '' && !editing;
+        && sessionId !== undefined && typeof turn === 'number' && (text !== '' || attachments.length > 0) && !editing;
+      const emptyEdit = draft.trim() === '' && kept.length + added.length === 0;
 
       function beginEdit() {
         setDraft(text);
+        setKept(attachmentIndices(data.content));
+        setAdded([]);
         setError(null);
         setEditing(true);
+      }
+
+      function stopEditing() {
+        added.forEach(function (item) { revokePreview(item.url); });
+        setAdded([]);
+        setEditing(false);
+      }
+
+      function addFiles(files) {
+        const list = Array.prototype.slice.call(files || []);
+        if (list.length === 0) return;
+        const images = list.filter(isImageFile);
+        setError(images.length < list.length ? t('imageType') : null);
+        if (images.length === 0) return;
+        setAdded(function (previous) {
+          return previous.concat(images.map(function (file) {
+            addedImageSeq += 1;
+            return { id: addedImageSeq, file: file, url: previewUrl(file) };
+          }));
+        });
+      }
+
+      function removeAdded(item) {
+        revokePreview(item.url);
+        setAdded(function (previous) { return previous.filter(function (candidate) { return candidate !== item; }); });
+      }
+
+      function hasFiles(transfer) {
+        return !!transfer && Array.prototype.indexOf.call(transfer.types || [], 'Files') !== -1;
       }
 
       async function submit() {
         const blockIndex = firstTextBlockIndex(data.content);
         // An unchanged draft is still a resend: it branches and regenerates.
-        if (blockIndex === -1 || draft.trim() === '') { setEditing(false); return; }
+        if (emptyEdit) { stopEditing(); return; }
+        const original = attachmentIndices(data.content);
+        // Unchanged attachments are left out, and the host keeps them exactly as they were.
+        const changed = added.length > 0 || kept.length !== original.length;
         setBusy(true);
         setError(null);
         try {
+          const encoded = await Promise.all(added.map(function (item) { return encodeImage(item.file); }));
           const result = await mutate({
             action: 'edit',
             sessionId: sessionId,
             eventSeq: data.seq,
-            blockIndex: blockIndex,
+            ...(blockIndex === -1 ? {} : { blockIndex: blockIndex }),
             text: draft,
+            ...(changed ? { attachments: kept.map(function (index) { return { keep: index }; }).concat(encoded) } : {}),
             stopPrevious: prefs.stopOnEdit,
           });
           const currentTree = treeStore.get(sessionId);
           if (currentTree && Array.isArray(currentTree.versions)) {
+            const sent = draft.trim() === '' ? '' : draft;
+            const keptImages = kept.filter(function (index) { return data.content[index].type === 'image'; }).length;
             const newV = {
               sessionId: result.sessionId,
               parentSessionId: sessionId,
@@ -1673,13 +1877,13 @@ return {
               createdAt: Date.now(),
               current: true,
               onCurrentPath: true,
-              after: draft,
-              turns: [{ turn: turn, text: draft, time: Date.now() }],
+              after: sent,
+              turns: [{ turn: turn, text: sent, images: keptImages + added.length, time: Date.now() }],
             };
             treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
           }
           treeStore.load(result.sessionId);
-          setEditing(false);
+          stopEditing();
           openWhenListed(navigation, result.sessionId);
         } catch (e) {
           setError(operationError(e));
@@ -1706,7 +1910,7 @@ return {
               current: true,
               onCurrentPath: true,
               before: text,
-              turns: [{ turn: turn, text: text, time: Date.now() }],
+              turns: [{ turn: turn, text: text, images: images, time: Date.now() }],
             };
             treeStore.setTree(result.sessionId, currentTree.versions.concat([newV]));
           }
@@ -1733,32 +1937,93 @@ return {
         const cancelButton = function (key) {
           return React.createElement('button', {
             key: key, type: 'button', className: 'mtx-btn', disabled: busy,
-            onClick: function () { setEditing(false); },
+            onClick: stopEditing,
           }, t('cancel'));
         };
         const confirmButton = function (key, label) {
           return React.createElement('button', {
             key: key, type: 'button', className: 'mtx-btn', 'data-primary': '',
-            disabled: busy || draft.trim() === '',
+            disabled: busy || emptyEdit,
             onClick: submit,
           }, label);
         };
+        const chips = kept.map(function (index) {
+          const block = data.content[index];
+          const name = block.attachment.name || '';
+          return React.createElement(AttachmentChip, {
+            key: 'kept-' + index, kind: block.type, title: name, busy: busy,
+            onRemove: function () { setKept(kept.filter(function (candidate) { return candidate !== index; })); },
+          }, block.type === 'image'
+            ? React.createElement(ChipImage, { attachment: block.attachment, loadImage: props.loadImage })
+            : React.createElement('span', { className: 'mtx-chip-name' }, name));
+        }).concat(added.map(function (item) {
+          return React.createElement(AttachmentChip, {
+            key: 'added-' + item.id, kind: 'image', title: item.file.name, busy: busy,
+            onRemove: function () { removeAdded(item); },
+          }, React.createElement(AddedImage, { url: item.url, name: item.file.name }));
+        }));
         return React.createElement('div', { className: 'mtx-row' },
-          React.createElement('div', { className: 'mtx-editor' },
+          React.createElement('div', {
+            className: 'mtx-editor',
+            // Images dropped on the editor join this edit, not the composer's
+            // draft. DSH counts a file drag's enter and leave events on the
+            // document to show its full-page drop invitation; keeping every one
+            // inside the editor out of that count hides the invitation here, and
+            // a drop it never sees cannot leave it on screen.
+            onDragEnter: function (e) {
+              if (!hasFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+            },
+            onDragOver: function (e) {
+              if (!hasFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              e.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+            },
+            onDragLeave: function (e) {
+              if (hasFiles(e.dataTransfer)) e.stopPropagation();
+            },
+            onDrop: function (e) {
+              if (!hasFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (!busy) addFiles(e.dataTransfer.files);
+            },
+          },
+            chips.length > 0 ? React.createElement('div', { className: 'mtx-chips' }, chips) : null,
             React.createElement('textarea', {
               className: 'mtx-textarea',
               value: draft,
               autoFocus: true,
               onChange: function (e) { setDraft(e.target.value); },
               onKeyDown: function (e) {
-                if (e.key === 'Escape') setEditing(false);
+                if (e.key === 'Escape') stopEditing();
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit();
               },
+              onPaste: function (e) {
+                const clipboard = e.clipboardData;
+                const files = Array.prototype.slice.call((clipboard && clipboard.files) || []).filter(isImageFile);
+                if (files.length === 0 || busy) return;
+                addFiles(files);
+                // A pasted image alone adds the image; text pasted with it is pasted as usual.
+                if (!clipboard.getData('text/plain')) e.preventDefault();
+              },
             }),
-            images > 0 ? React.createElement('div', { className: 'mtx-img' }, t('images', { count: images })) : null,
             error ? React.createElement('div', { className: 'mtx-error' }, error) : null,
-            React.createElement('div', { className: 'mtx-editor-actions' },
-              cancelButton('c-in'), confirmButton('s-in', t('send'))
+            React.createElement('div', { className: 'mtx-editor-bar' },
+              React.createElement('button', {
+                type: 'button', className: 'mtx-act', 'data-act': 'add-image', disabled: busy,
+                title: t('addImages'), 'aria-label': t('addImages'),
+                onClick: function () { if (fileInput.current) fileInput.current.click(); },
+              }, ImageIcon()),
+              React.createElement('input', {
+                ref: fileInput, type: 'file', accept: IMAGE_TYPES.join(','), multiple: true, hidden: true,
+                onChange: function (e) { addFiles(e.target.files); e.target.value = ''; },
+              }),
+              React.createElement('div', { className: 'mtx-editor-actions' },
+                cancelButton('c-in'), confirmButton('s-in', t('send'))
+              )
             )
           ),
           React.createElement('div', { className: 'mtx-editor-outside' },
@@ -2053,6 +2318,7 @@ return {
             const summary = titles[n.sessionId];
             const sub = (n.archived ? t('archivedTag') + ' · ' : '')
               + (n.text ? '“' + clip(n.text, 44) + '” · ' : '')
+              + (n.images ? t('imageTurn', { count: n.images }) + ' · ' : '')
               + (n.isRoot && !n.text && summary && summary.displayTitle ? clip(summary.displayTitle, 24) + ' · ' : '')
               + timeLabel(n.time);
             return React.createElement('div', {

@@ -4,12 +4,12 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { deepseekExportEntries } from '../test/fixtures/deepseek-export.mjs';
-import { launchQA, settleTree } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
 
 const qa = await launchQA('sidebar-current');
 const { page, out, origin } = qa;
 const host = JSON.parse(await readFile(join(qa.home, 'process.json'), 'utf8')).version;
-const nativeIdSearch = ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3'].includes(host);
+const nativeIdSearch = ['0.2.2-rc.1', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5', '0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-rc.1'].includes(host);
 const evidence = { source: process.env.DSH_QA_SHA, host, browser: qa.browser.version(), checks: [], errors: qa.errors, httpErrors: qa.httpErrors };
 const rows = () => page.locator('[class*="_searchResultRow"]');
 const row = id => page.locator(`[data-row-key="session:${id}"]`);
@@ -40,7 +40,7 @@ async function prefs(foldSidebar, remember) {
   const select = page.getByRole('combobox', { name: 'Open a conversation at', exact: true });
   initialOpenMode ??= await select.inputValue();
   await select.selectOption(openMode(remember));
-  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await closeSettings(page);
   assert.deepEqual(await page.evaluate(() => {
     const p = JSON.parse(localStorage.getItem('dsh-plugin-message-tree:prefs'));
     return [p.foldSidebar, p.openVersion];

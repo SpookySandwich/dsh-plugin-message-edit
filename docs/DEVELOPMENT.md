@@ -57,12 +57,16 @@ fresh checkout before running tests (Node 22.19+ or Node 24; official DSH `0.2.2
 - `test/client-images.test.mjs`: loads the generated client through its module
   loader, mounts its registered user-message component using React and jsdom,
   and checks image delegation, multiple/image-only messages, old-host fallback,
-  text-only messages, Quote text-interaction source marking, and entering/cancelling
-  an edit. Host services and the image gallery are test doubles; these are not
+  text-only messages, Quote text-interaction source marking, entering/cancelling
+  an edit, and editing images: removing kept ones, adding them by picker, paste
+  and drop, editing and retrying an image-only message, the request's
+  attachment list, released previews, localized image refusals, and Versions
+  cards labelled by their image count when an edit left no text. Host
+  services and the image gallery are test doubles; these are not
   full DSH integration tests.
 - `test/client-locale.test.mjs`: exercises the generated client against the
   published `@deepseek-ai/dsh-client-locale` runtime (`test/fixtures/locale-runtime.mjs`),
-  checking 45-key parity, placeholder parity, Russian lookup and interpolation,
+  checking 52-key parity, placeholder parity, Russian lookup and interpolation,
   language-catalog registration (`Русский`), `ru-RU` browser detection,
   English fallback, preloaded language-pack respect, and disposal cleanup.
 - `test/client-registration.test.mjs`: checks module dependencies and visible
@@ -81,13 +85,17 @@ fresh checkout before running tests (Node 22.19+ or Node 24; official DSH `0.2.2
   retry ancestry, nested version markers, cache invalidation, refusing a version
   whose history and prompt exceed the model window (with compaction before and
   inside the edited turn) while allowing one below it whatever output the
-  request reserves, checking that before stop-on-edit cancels anything, side
+  request reserves, measuring it over unstored Session data on hosts that
+  construct sessions from data (`0.2.3-alpha.4` and later),
+  checking that before stop-on-edit cancels anything, side
   and subagent sessions outside version families,
-  and carrying a user rename into new versions.
+  carrying a user rename into new versions, and edits that remove, keep and
+  add images or edit an image-only message, with malformed and refused images
+  rejected before anything is stored, stopped or created.
 
 GitHub Actions runs these checks for pull requests and branch pushes, on
 Linux (Node 22 and 24) and Windows (Node 22), plus official DSH host acceptance
-(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, `0.2.3-alpha.2`, and `0.2.3-alpha.3` on Linux and Windows with Node `^24.22.3`; both alphas also run the SQLite store). It also runs:
+(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, `0.2.3-alpha.2`, `0.2.3-alpha.3`, `0.2.3-alpha.4`, and `0.3.0-rc.1` on Linux and Windows with Node `^24.22.3`; the four latest also run the SQLite store). It also runs:
 
 ```bash
 npm run check:package
@@ -115,7 +123,7 @@ To add new tests, edit [`test/tree.test.mjs`](file:///D:/dsh-plugin-message-edit
 
 `test/fixtures/dsh-acceptance.mjs` is an offline model adapter and live/cold
 session fixture for the official hosts in the CI matrix above and `0.2.3-alpha.1`.
-DSH `0.2.3-alpha.2` and `0.2.3-alpha.3` require Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
+DSH `0.2.3-alpha.2` through `0.3.0-rc.1` require Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
 hosts and `0.2.3-alpha.1` require Node `>=24.9.0`. Earlier hosts support Node
 `22.19+` or Node `24`. Build `0.2.3-alpha.1` from its tag because its npm package
 fails at startup. Mount the fixture only in a new temporary home whose name
@@ -135,7 +143,10 @@ Since DSH `0.2.3-alpha.1` the Web server authenticates plugin routes; the
 verifier exchanges the printed launch URL's token for the host's session cookie.
 
 The verifier exercises real HTTP edit/retry operations, local model execution,
-image retention, unchanged source messages, and nested branch markers. On hosts
+image retention, unchanged source messages, and nested branch markers. It also
+replaces one of a message's images with a new one stored through DSH's image
+admission, leaves only an image, captions that image-only message with a new
+image, and retries it, each answered by the local model. On hosts
 with Agent Team mode (rc.3 and later), it turns the mode on for the live source
 and requires every branch to keep its source's mode, including a branch resumed
 after restart. Restart

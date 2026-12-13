@@ -5,7 +5,7 @@ import { apply } from '../lib/index.js';
 
 // Exercise the public HTTP route with both documented DSH session shapes.
 // Lifecycle/model execution is a double; real-runtime acceptance is separate.
-function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams, tokenMeter, llm, prepare, sessionTitle } = {}) {
+function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams, tokenMeter, llm, prepare, sessionData, sessionTitle, attachments } = {}) {
   const records = new Map();
   const agents = new Map();
   const creations = [];
@@ -64,6 +64,8 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
       flush: async () => {},
       prepare,
     },
+    sessionData,
+    attachments,
     sessionPersistence: {},
     agentPresets,
     agentTeams,
@@ -341,11 +343,15 @@ test('Team mode is not read from subagent sources or hosts without the mode API'
 
 // A long conversation compacts itself: once inside turn 2 (part of the prefix a
 // turn-3 version inherits) and once inside turn 3 (cut off with that turn).
-function compactedHarness(measured, { window = 1000, maxTokens, failInfo = false } = {}) {
+function compactedHarness(measured, { window = 1000, maxTokens, failInfo = false, sessionData } = {}) {
   const prepared = [];
   const measuredDrafts = [];
   const h = harness(true, false, {
-    prepare(id, options) { const draft = { id, ...structuredClone(options) }; prepared.push(draft); return draft; },
+    sessionData,
+    // DSH 0.2.3-alpha.4 and later construct a Session over Session data.
+    prepare: sessionData === undefined
+      ? (id, options) => { const draft = { id, ...structuredClone(options) }; prepared.push(draft); return draft; }
+      : (data, options) => { const draft = { data, options }; prepared.push(draft); return draft; },
     tokenMeter: {
       measure(draft) { measuredDrafts.push(draft); return { totalTokens: measured }; },
       estimateMessage: message => message.content.filter(block => block.type === 'text').reduce((sum, block) => sum + block.text.length, 0),
@@ -411,6 +417,60 @@ for (const action of ['edit', 'retry']) {
     assert.equal(prepared[0].meta.parentSession, 'source');
   });
 }
+
+test('on Session-data hosts the version is measured over data that is never stored', async () => {
+  const stateReads = [];
+  const sessionData = {
+    async create() { throw new Error('Measuring must not store a session'); },
+    getState(view, key) { stateReads.push([view, key]); return { value: key }; },
+    getStates(view, keys) { stateReads.push([view, keys]); return { states: {} }; },
+  };
+  for (const [measured, status] of [[1000, 409], [700, 200]]) {
+    const { h, source, prepared, measuredDrafts } = compactedHarness(measured, { window: 1000, sessionData });
+    source.session.header.version = 4;
+    const before = structuredClone(source.events);
+    const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: turnThree(source).seq,
+      blockIndex: 0, text: 'edited third' });
+    assert.equal(result.status, status, JSON.stringify(result.body));
+    assert.equal(prepared.length, 1);
+    assert.equal(measuredDrafts[0], prepared[0]);
+    const { data, options } = prepared[0];
+    assert.deepEqual(options, { mode: 'create' });
+    const startOfThree = before.findLast(event => event.type === 'turn/start').seq;
+    const seed = data.snapshotEvents();
+    assert.deepEqual(seed.slice(0, startOfThree), before.slice(0, startOfThree));
+    assert.equal(seed.length, startOfThree + 1);
+    assert.equal(seed.at(-1).type, 'message-tree/version');
+    assert.equal(data.seq, seed.length);
+    assert.equal(data.inheritedEventCount, seed.length);
+    assert.equal(data.isEmpty, false);
+    assert.match(data.header.id, /^session-/);
+    assert.notEqual(data.header.id, result.body.sessionId);
+    assert.equal(data.header.version, 4, 'The header keeps the source session format');
+    assert.equal(data.header.isSeeded, true);
+    assert.equal(data.header.parentSession, 'source');
+    assert.equal(data.header.cwd, '/qa');
+    assert.ok(Object.isFrozen(data.header));
+    // A Session constructed over it appends its own inherited marker, and its
+    // states fold through the host service on the one read-only view.
+    data.append([{ type: 'session/end-seed', seq: seed.length, time: 1, data: { inherited: true } }]);
+    const view = data.readonlyView();
+    assert.equal(view, data.readonlyView());
+    assert.equal(view.seq, seed.length + 1);
+    assert.equal(view.eventAt(seed.length).type, 'session/end-seed');
+    assert.equal((await view.readEvents()).length, seed.length + 1);
+    assert.deepEqual(data.getState('requestHeader'), { value: 'requestHeader' });
+    assert.equal(stateReads.at(-1)[0], data);
+    await assert.rejects(data.fork('child', { at: 0 }));
+    if (status === 409) {
+      assert.equal(result.body.code, 'context-window');
+      assert.equal(h.creations.length, 0);
+      assert.deepEqual([...h.records.keys()], ['source']);
+    } else {
+      assert.deepEqual(h.creations[0].seed, seed.slice(0, startOfThree + 1));
+    }
+  }
+});
 
 test('a version that fits after DSH compacts it is created from the measured seed', async () => {
   const { h, source, prepared } = compactedHarness(700, { window: 1000 });
@@ -565,6 +625,126 @@ test('unreadable live history returns an actionable error without creating a bra
   assert.equal(result.status, 409);
   assert.match(result.body.error, /snapshotEvents\(\)/);
   assert.equal(h.creations.length, 0);
+});
+
+// Issue #17: an edit may remove, keep and add images, and edit an image-only message.
+function imageHarness({ limit = 20, modalities = ['text', 'image'], refuse } = {}) {
+  const admitted = [];
+  const h = harness(true, false, {
+    attachments: {
+      imageLimits: { maxImagesPerMessage: limit },
+      async admitPromptContent(parts) {
+        admitted.push(structuredClone(parts));
+        if (refuse) throw Object.assign(new Error('Image exceeds the configured byte limit.'), { name: 'AttachmentError', code: refuse });
+        return parts.map((part, index) => ({ type: 'image', attachment: { attachmentId: `sha256:new-${index}`, name: part.name } }));
+      },
+    },
+    llm: { async resolveModelInfo(provider, model) { return { provider, id: model, inputModalities: modalities }; } },
+  });
+  const source = h.records.get('source');
+  // An image-only prompt after the two text-and-image turns.
+  h.agents.get('source').followup({ id: 'image-only', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'image', attachment: { attachmentId: 'sha256:only' } }] });
+  const queued = id => h.records.get(id).events.findLast(event => event.type === 'user/message').data.content;
+  return { h, source, admitted, queued, imageOnlySeq: source.events.findLast(event => event.type === 'user/message').seq };
+}
+const newImage = { type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'added.png' };
+
+test('an edit removes, keeps and adds images in the order the composer sends them', async () => {
+  const { h, source, admitted, queued } = imageHarness();
+  const before = structuredClone(source.events);
+  const original = source.events[2].data.content;
+  let result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0,
+    text: 'edited', attachments: [{ keep: 1 }, newImage] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  // Only the new image goes through admission; the kept one is the message's own reference.
+  assert.deepEqual(admitted, [[newImage]]);
+  assert.deepEqual(queued(result.body.sessionId), [{ type: 'text', text: 'edited' }, original[1],
+    { type: 'image', attachment: { attachmentId: 'sha256:new-0', name: 'added.png' } }]);
+  result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0,
+    text: 'no images', attachments: [] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(queued(result.body.sessionId), [{ type: 'text', text: 'no images' }]);
+  // Clearing the text of a message with an image sends the image alone.
+  result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: '  ' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(queued(result.body.sessionId), [original[1]]);
+  // The tree shows that version by its image, not by text it no longer has.
+  const tree = await h.request('GET', undefined, result.body.sessionId);
+  assert.equal(tree.status, 200, JSON.stringify(tree.body));
+  const cleared = tree.body.versions.find(version => version.sessionId === result.body.sessionId);
+  assert.deepEqual([cleared.before, cleared.after], ['original', '']);
+  assert.deepEqual(cleared.turns.find(turn => turn.turn === 1), { turn: 1, text: '', images: 1, time: cleared.turns[0].time });
+  const root = tree.body.versions.find(version => version.sessionId === 'source');
+  assert.equal(root.turns.find(turn => turn.turn === 1).images, 1);
+  assert.equal('images' in root.turns.find(turn => turn.turn === 2), true);
+  assert.equal(admitted.length, 1);
+  assert.deepEqual(source.events, before);
+});
+
+test('an image-only message can be edited, captioned and retried', async () => {
+  const { h, admitted, queued, imageOnlySeq } = imageHarness();
+  const only = { type: 'image', attachment: { attachmentId: 'sha256:only' } };
+  let result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: imageOnlySeq, text: 'caption' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(queued(result.body.sessionId), [only, { type: 'text', text: 'caption' }]);
+  const child = h.records.get(result.body.sessionId);
+  const marker = child.events.find(event => event.type === 'message-tree/version' && event.data.sessionId === result.body.sessionId);
+  assert.deepEqual([marker.data.effect.before, marker.data.effect.after], ['', 'caption']);
+  result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: imageOnlySeq, text: '',
+    attachments: [newImage] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(queued(result.body.sessionId), [{ type: 'image', attachment: { attachmentId: 'sha256:new-0', name: 'added.png' } }]);
+  assert.equal(admitted.length, 1);
+  result = await h.request('POST', { action: 'retry', sessionId: 'source', turn: 3 });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(queued(result.body.sessionId), [only]);
+});
+
+test('malformed attachment edits are rejected before anything is stored, stopped or created', async () => {
+  const { h, admitted, imageOnlySeq } = imageHarness();
+  const cancelled = [];
+  h.agents.get('source').cancel = reason => cancelled.push(reason);
+  for (const body of [
+    { eventSeq: 2, blockIndex: 0, text: '', attachments: [] },
+    { eventSeq: 2, blockIndex: 0, text: 'x', attachments: [{ keep: 0 }, newImage] },
+    { eventSeq: 2, blockIndex: 0, text: 'x', attachments: [{ keep: 1 }, { keep: 1 }, newImage] },
+    { eventSeq: 2, blockIndex: 0, text: 'x', attachments: [{ type: 'image', data: 'AAAA' }] },
+    { eventSeq: 2, blockIndex: 0, text: 'x', attachments: 'all' },
+    { eventSeq: 2, text: 'x', attachments: [newImage] },
+    { eventSeq: imageOnlySeq, text: ' ', attachments: [] },
+  ]) {
+    const result = await h.request('POST', { action: 'edit', sessionId: 'source', stopPrevious: true, ...body });
+    assert.equal(result.status, 400, JSON.stringify([body, result.body]));
+  }
+  assert.deepEqual(admitted, []);
+  assert.deepEqual(cancelled, []);
+  assert.equal(h.creations.length, 0);
+});
+
+test('a refused new image is explained, cancels no reply and creates nothing', async () => {
+  for (const [options, reason, limit] of [
+    [{ limit: 1 }, 'TOO_MANY_IMAGES', 1],
+    [{ modalities: ['text'] }, 'MODEL_DOES_NOT_SUPPORT_IMAGES', undefined],
+    [{ refuse: 'IMAGE_TOO_LARGE' }, 'IMAGE_TOO_LARGE', undefined],
+  ]) {
+    const { h, admitted } = imageHarness(options);
+    const cancelled = [];
+    h.agents.get('source').cancel = cause => cancelled.push(cause);
+    const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0,
+      text: 'edited', attachments: [{ keep: 1 }, newImage], stopPrevious: true });
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.code, 'attachment');
+    assert.equal(result.body.reason, reason);
+    assert.equal(result.body.limit, limit);
+    assert.equal(admitted.length, reason === 'IMAGE_TOO_LARGE' ? 1 : 0, 'Nothing is stored before the request is known to be allowed');
+    assert.deepEqual(cancelled, []);
+    assert.equal(h.creations.length, 0);
+  }
+  // Removing images never meets the image limit.
+  const { h } = imageHarness({ limit: 0 });
+  const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: 'x', attachments: [{ keep: 1 }] });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
 });
 
 test('invalid edit targets are rejected without creating a branch', async () => {

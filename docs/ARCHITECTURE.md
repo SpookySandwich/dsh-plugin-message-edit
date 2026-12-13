@@ -50,6 +50,7 @@ Because DSH session event logs are append-only without native in-session branchi
 ### 1.2 Client Half (`plugin.client.js`)
 - Runs in the browser / renderer process.
 - Injects a shadowed `user` message renderer at priority `-1` to add the edit/copy/retry toolbar and `‹ n/m ›` version ring without modifying agent responses, tool calls, or reasoning blocks.
+- Its editor shows the message's images and files with remove controls and adds images from a file picker, a paste into the text box, or a drop on the editor. File drags over the editor are kept out of DSH's document-level drop handling, so the composer neither receives the drop nor keeps its drop invitation on screen.
 - Adds the **Versions** tab (`VIEW_ORDER: 16`) providing an interactive pan/zoom graph with spring physics.
 - Adds settings options in **Settings → Message Edit** with live layout switching (ChatGPT, DeepSeek, Claude styles).
 
@@ -130,6 +131,17 @@ Returns the entire conversation family surrounding the requested session.
 Performs branch creation or reactivation.
 
 - **`edit`**: Rewinds to before the specified user turn, creates a new branched session, appends a durable `message-tree/version` marker, and submits the replacement prompt.
+  `blockIndex` names the text block being edited; a message of images alone has
+  none and gains a text block when the edit adds one, while blank text removes it.
+  An optional `attachments` list replaces the message's images and files, in
+  order: `{ "keep": index }` keeps an attachment of the edited message by its
+  content index (a request can keep only what that message carried), and
+  `{ "type": "image", "mediaType", "data", "name"? }` adds an image as DSH's
+  composer sends one (base64). Without the list the attachments stay as they
+  were. New images go through `ctx.attachments.admitPromptContent()`, after the
+  rest of the request is validated and the model is checked for image input, and
+  before anything is measured, stopped or created; a refused image answers 409
+  with `code: "attachment"`, its DSH `reason` and, for the image count, `limit`.
 - **`retry`**: Rewinds to before the target turn, creates a child session, and replays the original user prompt.
 - **`activate`**: Unarchives an archived version session via the host registry queue so the client can navigate to it.
 

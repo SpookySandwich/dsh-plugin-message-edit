@@ -45,11 +45,12 @@ async function mount(t, content, renderMessageImages, options = {}) {
     }
     assert.deepEqual(browserErrors, [], 'Browser event handlers must not throw');
   });
-  let component;
+  let component, versionsView;
   const slots = {
     inject(_name, register) { register(); },
     register(spec, view) {
       if (spec.name === 'conversation.chat.node' && spec.key === 'user') component = view;
+      if (spec.name === 'conversation.view') versionsView = view;
       return () => {};
     },
   };
@@ -66,6 +67,8 @@ async function mount(t, content, renderMessageImages, options = {}) {
   runInNewContext(bundle, {
     window: dom.window, document: dom.window.document, console,
     setTimeout, clearTimeout,
+    // The Versions graph animates its cards; a timer stands in for frames.
+    requestAnimationFrame: callback => setTimeout(() => callback(Date.now()), 16), cancelAnimationFrame: clearTimeout,
   }, { filename: 'lib/client.js' });
   plugin.apply({
     get(name) { return name === 'slots' ? slots : name === 'sessions' ? {
@@ -81,6 +84,11 @@ async function mount(t, content, renderMessageImages, options = {}) {
     renderMessageImages,
     ...options.props,
   };
+  if (options.view === 'versions') {
+    assert.equal(typeof versionsView, 'function', 'The Versions view must register');
+    await act(async () => root.render(React.createElement(versionsView, { sessionId: 'session-test' })));
+    return dom.window.document;
+  }
   await act(async () => root.render(React.createElement(component, props)));
   if (options.controls) Object.assign(options.controls, {
     async render(next) { Object.assign(props, next); await act(async () => root.render(React.createElement(component, props))); },
@@ -340,7 +348,7 @@ test('Russian fallback images show loading, open and unavailable messages throug
   assert.equal(doc.querySelector('[role="status"]').textContent, 'ru.png: Изображение недоступно');
 });
 
-test('Russian native-factory fallback and edit/cancel preserve images and translated retention notice', async t => {
+test('Russian native-factory fallback and edit/cancel show the images being edited with translated controls', async t => {
   const locale = createLocale(['ru']);
   const doc = await mount(t, [text('Photo'), photo('one'), { type: 'image' }], undefined, { locale, props: {
     loadImage: async () => '/one.png',
@@ -350,7 +358,10 @@ test('Russian native-factory fallback and edit/cancel preserve images and transl
   assert.match(doc.body.textContent, /Изображение недоступно/);
   assert.equal(doc.querySelector('[data-act="edit"]').title, 'Редактировать сообщение');
   await act(async () => doc.querySelector('[data-act="edit"]').click());
-  assert.equal(doc.querySelector('.mtx-img').textContent, 'Изображений сохранено как есть: 2');
+  // The stored image is a removable chip; the block without an attachment is not one.
+  assert.deepEqual([...doc.querySelectorAll('.mtx-chip img')].map(img => img.getAttribute('src')), ['/one.png']);
+  assert.equal(doc.querySelector('[data-act="remove-attachment"]').title, 'Удалить');
+  assert.equal(doc.querySelector('[data-act="add-image"]').title, 'Добавить изображения');
   await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === 'Отмена').click());
   assert.ok(doc.querySelector('.mtx-native-images img'));
 });
@@ -386,6 +397,176 @@ test('a context-window refusal of a retry is explained under the message', async
   assert.deepEqual(posts.map(post => post.action), ['retry']);
   assert.match(doc.querySelector('.mtx-error').textContent, /^Это сообщение вместе с предыдущим разговором занимает около .+ токенов/);
   assert.ok(doc.querySelector('.mtx-error').textContent.includes((80000).toLocaleString()));
+});
+
+// Issue #17: images can be removed and added while editing, and image-only messages edited and retried.
+function acceptingFetch(posts, reply = () => ({ ok: true, status: 200, body: { sessionId: 'session-new', queuedTurns: 1 } })) {
+  return async (url, init) => {
+    if (init?.method !== 'POST') return { ok: true, json: async () => ({ versions: [] }) };
+    posts.push(JSON.parse(init.body));
+    const { ok, status, body } = reply();
+    return { ok, status, json: async () => body };
+  };
+}
+async function until(condition) {
+  for (let tries = 0; tries < 100 && !condition(); tries++) await act(async () => new Promise(resolve => setTimeout(resolve, 10)));
+  assert.ok(condition(), 'Timed out waiting for the editor');
+}
+const button = (doc, label) => [...doc.querySelectorAll('button')].find(candidate => candidate.textContent === label);
+const png = (doc, name) => new doc.defaultView.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: 'image/png' });
+function withPreviews(doc) {
+  const urls = { made: [], revoked: [] };
+  doc.defaultView.URL.createObjectURL = file => { const url = `blob:qa/${file.name}`; urls.made.push(url); return url; };
+  doc.defaultView.URL.revokeObjectURL = url => urls.revoked.push(url);
+  return urls;
+}
+async function pick(doc, files) {
+  const input = doc.querySelector('input[type="file"]');
+  Object.defineProperty(input, 'files', { configurable: true, value: files });
+  await act(async () => input.dispatchEvent(new doc.defaultView.Event('change', { bubbles: true })));
+}
+
+test('an image-only message can be edited and retried, and a caption is sent without a text block index', async t => {
+  const posts = [];
+  const doc = await mount(t, [photo('only')], undefined, { style: 'claude', fetch: acceptingFetch(posts),
+    props: { loadImage: async () => '/only.png' } });
+  assert.equal(doc.querySelector('[data-act="edit"]').disabled, false);
+  assert.equal(doc.querySelector('[data-act="retry"]').disabled, false);
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  assert.equal(doc.querySelector('textarea').value, '');
+  assert.equal(doc.querySelectorAll('.mtx-chip').length, 1);
+  assert.equal(button(doc, 'Save').disabled, false, 'An image alone is a message');
+  await act(async () => {
+    const area = doc.querySelector('textarea');
+    Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(area, 'What is this?');
+    area.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+  });
+  await act(async () => button(doc, 'Save').click());
+  await until(() => posts.length === 1);
+  assert.deepEqual(posts[0], { action: 'edit', sessionId: 'session-test', eventSeq: 2, text: 'What is this?', stopPrevious: true });
+  await until(() => !doc.querySelector('textarea'));
+  await act(async () => doc.querySelector('[data-act="retry"]').click());
+  await until(() => posts.length === 2);
+  assert.deepEqual(posts[1], { action: 'retry', sessionId: 'session-test', turn: 1, stopPrevious: true });
+});
+
+test('removing a kept image and adding new ones sends the edited attachment list in order', async t => {
+  const posts = [];
+  const doc = await mount(t, [text('Compare'), photo('a'), photo('b')], undefined, { fetch: acceptingFetch(posts),
+    props: { loadImage: async attachment => `/${attachment.id}.png` } });
+  const urls = withPreviews(doc);
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  assert.deepEqual([...doc.querySelectorAll('.mtx-chip img')].map(img => img.getAttribute('src')), ['/a.png', '/b.png']);
+  await act(async () => doc.querySelectorAll('[data-act="remove-attachment"]')[0].click());
+  await pick(doc, [png(doc, 'new.png'), png(doc, 'other.png')]);
+  assert.deepEqual([...doc.querySelectorAll('.mtx-chip img')].map(img => img.getAttribute('src')),
+    ['/b.png', 'blob:qa/new.png', 'blob:qa/other.png']);
+  // Remove one added image again: its preview is released.
+  await act(async () => doc.querySelectorAll('[data-act="remove-attachment"]')[2].click());
+  assert.deepEqual(urls.revoked, ['blob:qa/other.png']);
+  await act(async () => button(doc, 'Send').click());
+  await until(() => posts.length === 1);
+  assert.deepEqual(posts[0], { action: 'edit', sessionId: 'session-test', eventSeq: 2, blockIndex: 0, text: 'Compare',
+    attachments: [{ keep: 2 }, { type: 'image', mediaType: 'image/png', data: 'iVBORw==', name: 'new.png' }],
+    stopPrevious: true });
+  await until(() => !doc.querySelector('textarea'));
+  assert.deepEqual(urls.revoked, ['blob:qa/other.png', 'blob:qa/new.png'], 'Previews are released when the edit is sent');
+});
+
+test('an unchanged attachment set is left out of the request, and removing everything disables sending', async t => {
+  const posts = [];
+  const doc = await mount(t, [text('Keep'), photo('a')], undefined, { fetch: acceptingFetch(posts) });
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  await act(async () => doc.querySelector('[data-act="remove-attachment"]').click());
+  await act(async () => {
+    const area = doc.querySelector('textarea');
+    Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(area, ' ');
+    area.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+  });
+  assert.equal(button(doc, 'Send').disabled, true, 'Nothing would be left to send');
+  await act(async () => button(doc, 'Cancel').click());
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  await act(async () => button(doc, 'Send').click());
+  await until(() => posts.length === 1);
+  assert.equal('attachments' in posts[0], false);
+});
+
+test('pasted and dropped images join the edit; other files are refused in the user\'s language', async t => {
+  const posts = [];
+  const doc = await mount(t, [text('Paste here')], undefined, { locale: createLocale(['zh']), fetch: acceptingFetch(posts) });
+  const urls = withPreviews(doc);
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  const paste = new doc.defaultView.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, 'clipboardData', { value: { files: [png(doc, 'pasted.png')], getData: () => '' } });
+  await act(async () => doc.querySelector('textarea').dispatchEvent(paste));
+  assert.equal(paste.defaultPrevented, true);
+  const drop = new doc.defaultView.Event('drop', { bubbles: true, cancelable: true });
+  const pdf = new doc.defaultView.File(['%PDF'], 'notes.pdf', { type: 'application/pdf' });
+  Object.defineProperty(drop, 'dataTransfer', { value: { types: ['Files'], files: [png(doc, 'dropped.png'), pdf] } });
+  await act(async () => doc.querySelector('.mtx-editor').dispatchEvent(drop));
+  assert.equal(drop.defaultPrevented, true);
+  assert.deepEqual(urls.made, ['blob:qa/pasted.png', 'blob:qa/dropped.png']);
+  assert.equal(doc.querySelector('.mtx-error').textContent, '只能添加能正常打开的 PNG、JPEG、WebP 或 GIF 图片。');
+  assert.equal(doc.querySelectorAll('.mtx-chip').length, 2);
+  await act(async () => button(doc, '取消').click());
+  assert.deepEqual(urls.revoked, urls.made, 'Cancelling releases every preview');
+});
+
+for (const [reason, limit, message] of [
+  ['TOO_MANY_IMAGES', 4, '一条消息最多可带 4 张图片。'],
+  ['IMAGE_TOO_LARGE', undefined, '图片太大，无法发送。请换一张更小的图片。'],
+  ['MODEL_DOES_NOT_SUPPORT_IMAGES', undefined, '此对话的模型不支持图片输入。'],
+  // A damaged file: DSH's own message is English only.
+  ['INVALID_IMAGE', undefined, '只能添加能正常打开的 PNG、JPEG、WebP 或 GIF 图片。'],
+  ['INVALID_ATTACHMENT_REF', undefined, 'Host says the image is corrupt.'],
+]) {
+  test(`a refused image (${reason}) is explained in the editor, which keeps the added images`, async t => {
+    const posts = [];
+    const doc = await mount(t, [text('Look')], undefined, { locale: createLocale(['zh']), fetch: acceptingFetch(posts, () => ({
+      ok: false, status: 409, body: { error: 'Host says the image is corrupt.', code: 'attachment', reason, ...limit === undefined ? {} : { limit } },
+    })) });
+    withPreviews(doc);
+    await act(async () => doc.querySelector('[data-act="edit"]').click());
+    await pick(doc, [png(doc, 'big.png')]);
+    await act(async () => button(doc, '发送').click());
+    await until(() => !!doc.querySelector('.mtx-error'));
+    assert.equal(doc.querySelector('.mtx-error').textContent, message);
+    assert.equal(doc.querySelectorAll('.mtx-chip').length, 1);
+    assert.equal(posts[0].attachments.length, 1);
+  });
+}
+
+test('an added image that does not decode shows its name in the chip, not a broken image', async t => {
+  const doc = await mount(t, [text('Look')], undefined, { fetch: acceptingFetch([]) });
+  withPreviews(doc);
+  await act(async () => doc.querySelector('[data-act="edit"]').click());
+  await pick(doc, [png(doc, 'not-really.png')]);
+  assert.equal(doc.querySelector('.mtx-chip img').getAttribute('src'), 'blob:qa/not-really.png');
+  await act(async () => doc.querySelector('.mtx-chip img').dispatchEvent(new doc.defaultView.Event('error')));
+  assert.equal(doc.querySelector('.mtx-chip img'), null);
+  assert.equal(doc.querySelector('.mtx-chip .mtx-chip-name').textContent, 'not-really.png');
+});
+
+test('Versions cards show what each version sent: an edit that left only images shows them, not the deleted text', async t => {
+  const original = 'First turn with images.';
+  const versions = [
+    { sessionId: 'session-test', createdAt: 1, turns: [{ turn: 1, text: original, images: 2, time: 1 }] },
+    { sessionId: 'cleared', parentSessionId: 'session-test', targetTurn: 1, operation: 'edit', before: original, after: '',
+      createdAt: 2, turns: [{ turn: 1, text: '', images: 1, time: 2 }] },
+    { sessionId: 'swapped', parentSessionId: 'session-test', targetTurn: 1, operation: 'edit', before: original, after: original,
+      createdAt: 3, turns: [{ turn: 1, text: original, images: 2, time: 3 }] },
+    { sessionId: 'retried', parentSessionId: 'session-test', targetTurn: 1, operation: 'retry', before: original, createdAt: 4 },
+    { sessionId: 'loading', parentSessionId: 'session-test', targetTurn: 1, operation: 'edit', before: original, after: '', createdAt: 5 },
+  ];
+  const doc = await mount(t, [], undefined, { view: 'versions', versions, locale: createLocale(['zh']) });
+  await until(() => doc.querySelectorAll('.mtx-card').length === 6);
+  const sub = id => doc.querySelector(`.mtx-card[data-id="${id}#t1"] .mtx-card-sub`).textContent;
+  assert.match(sub('session-test'), /^“First turn with images\.” · 2 张图片 · /);
+  assert.match(sub('cleared'), /^1 张图片 · /);
+  assert.doesNotMatch(sub('cleared'), /First turn/);
+  assert.match(sub('swapped'), /^“First turn with images\.” · 2 张图片 · /);
+  assert.match(sub('retried'), /^“First turn with images\.” · /);
+  assert.doesNotMatch(sub('loading'), /First turn/);
 });
 
 test('Russian image retention fallback works when no image renderer is supplied', async t => {
@@ -460,27 +641,29 @@ test('settling a load after unmount is harmless', async t => {
   assert.equal(doc.querySelector('img'), null);
 });
 
-test('editing cancels an outstanding load and cancelling reloads images', async t => {
-  const pending = [deferred(), deferred()];
+test('editing ignores the bubble\'s outstanding load, shows the image in the editor, and cancelling reloads it', async t => {
+  const pending = [deferred(), deferred(), deferred()];
   let calls = 0;
   const doc = await mount(t, [text('Edit'), photo('edit')], undefined, { props: { loadImage: () => pending[calls++].promise } });
   await act(async () => doc.querySelector('[data-act="edit"]').click());
   await act(async () => pending[0].resolve('/obsolete.png'));
   assert.equal(doc.querySelector('img'), null);
-  assert.match(doc.body.textContent, /1 image\(s\) kept as-is/);
+  assert.equal(doc.querySelectorAll('.mtx-chip').length, 1);
+  await act(async () => pending[1].resolve('/chip.png'));
+  assert.equal(doc.querySelector('.mtx-chip img').getAttribute('src'), '/chip.png');
   await act(async () => [...doc.querySelectorAll('button')].find(button => button.textContent === 'Cancel').click());
-  await act(async () => pending[1].resolve('/restored.png'));
+  await act(async () => pending[2].resolve('/restored.png'));
   assert.equal(doc.querySelector('img').getAttribute('src'), '/restored.png');
 });
 
-test('editing keeps the attachment notice and cancelling restores the host gallery', async t => {
+test('editing lists the images by name where the host offers no loader, and cancelling restores the host gallery', async t => {
   const calls = [];
   const doc = await mount(t, [text('Describe this'), photo('one')], gallery(calls));
   assert.ok(doc.querySelector('img'));
   await act(async () => doc.querySelector('[data-act="edit"]').click());
   assert.equal(doc.querySelector('textarea')?.value, 'Describe this');
   assert.equal(doc.querySelector('img'), null);
-  assert.equal(doc.querySelector('.mtx-img')?.textContent, '1 image(s) kept as-is');
+  assert.equal(doc.querySelector('.mtx-chip .mtx-chip-name')?.textContent, 'one.png');
   const cancel = [...doc.querySelectorAll('button')].find(button => button.textContent === 'Cancel');
   assert.ok(cancel);
   await act(async () => cancel.click());

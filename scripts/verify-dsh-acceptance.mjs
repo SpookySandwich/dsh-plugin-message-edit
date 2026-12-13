@@ -127,6 +127,52 @@ for (const id of ['session-qa-live', 'session-qa-cold']) {
     result: 'edit, images, local model reply, source preservation, tree, sibling retry, nested branch passed' }));
 }
 
+// Issue #17: an edit removes, keeps and adds images, and a message of images
+// alone is edited and retried. Only new versions are created, so the sources
+// the restart phase checks keep their own turns.
+const sharp = createRequire(join(process.env.DSH_QA_MODULES, 'package.json'))('sharp');
+const addedImage = { type: 'image', mediaType: 'image/png', name: 'added.png',
+  data: (await sharp({ create: { width: 48, height: 24, channels: 3, background: '#16a34a' } }).png().toBuffer()).toString('base64') };
+const lastUser = async sessionId => {
+  const session = (await state()).sessions.find(candidate => candidate.header.id === sessionId);
+  const reply = session.events.findLast(event => event.type === 'assistant/message')?.data.message.content
+    .map(block => block.text ?? '').join('');
+  return { session, user: session.events.findLast(isUser), reply };
+};
+for (const id of ['session-qa-live', 'session-qa-cold']) {
+  const original = (await state()).sessions.find(session => session.header.id === id).events.find(isUser);
+  const images = original.data.content.flatMap((block, index) => block.type === 'image' ? [index] : []);
+  assert.equal(images.length, 2);
+  const swapped = await post({ action: 'edit', sessionId: id, eventSeq: original.seq, blockIndex: 0,
+    text: 'Keep the second image and add a new one.', stopPrevious: true,
+    attachments: [{ keep: images[1] }, addedImage] });
+  let { session, user, reply } = await lastUser(swapped.sessionId);
+  assert.deepEqual(user.data.content.map(block => block.type), ['text', 'image', 'image']);
+  assert.deepEqual(user.data.content[1], original.data.content[images[1]]);
+  assert.match(user.data.content[2].attachment.attachmentId, /^sha256:/);
+  assert.notEqual(user.data.content[2].attachment.attachmentId, original.data.content[images[0]].attachment.attachmentId);
+  assert.match(reply, /Received 2 images/);
+  const imageOnly = await post({ action: 'edit', sessionId: id, eventSeq: original.seq, blockIndex: 0,
+    text: '', stopPrevious: true, attachments: [{ keep: images[0] }] });
+  ({ user, reply } = await lastUser(imageOnly.sessionId));
+  assert.deepEqual(user.data.content, [original.data.content[images[0]]]);
+  assert.match(reply, /Received 1 images/);
+  const captioned = await post({ action: 'edit', sessionId: imageOnly.sessionId, eventSeq: user.seq,
+    text: 'A caption for a new image.', stopPrevious: true, attachments: [addedImage] });
+  ({ session, user, reply } = await lastUser(captioned.sessionId));
+  assert.deepEqual(user.data.content.map(block => block.type), ['image', 'text']);
+  assert.equal(user.data.content[0].attachment.attachmentId, (await lastUser(swapped.sessionId)).user.data.content[2].attachment.attachmentId,
+    'The same bytes are stored once');
+  assert.equal(user.data.content[1].text, 'A caption for a new image.');
+  assert.equal(session.header.parentSession, id, 'Edits of one message hang off its original');
+  assert.match(reply, /Received 1 images/);
+  const retried = await post({ action: 'retry', sessionId: imageOnly.sessionId, turn: 1, stopPrevious: true });
+  ({ user, reply } = await lastUser(retried.sessionId));
+  assert.deepEqual(user.data.content, [original.data.content[images[0]]]);
+  assert.match(reply, /Received 1 images/);
+  console.log(JSON.stringify({ source: id, result: 'image swap, image-only edit, caption with new image and image-only retry passed' }));
+}
+
 if (process.env.DSH_QA_IMPORT === '1') {
   const require = createRequire(join(process.env.DSH_QA_MODULES, '@deepseek-ai/dsh-deepseek-chat-import/package.json'));
   const { zipSync } = require('fflate');

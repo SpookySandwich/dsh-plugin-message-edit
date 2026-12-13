@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA, settleTree } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
 const qa = await launchQA('sidebar-fts-off');
 const { page, out, origin } = qa;
 const family = JSON.parse(await readFile(join(out, 'family.json'), 'utf8'));
@@ -16,7 +16,7 @@ async function preferences(fold, remember) {
   await page.getByRole('button',{name:'Message Edit',exact:true}).click();
   await page.getByRole('checkbox',{name:'Group versions into one sidebar entry'}).setChecked(fold);
   await page.getByRole('combobox',{name:'Open a conversation at',exact:true}).selectOption(remember?'last':'root');
-  await page.getByRole('button',{name:'Close',exact:true}).click();
+  await closeSettings(page);
 }
 async function rename(id,title) { const result=await page.evaluate(({id,title})=>window.__qa.ctx.get('sessions').manager.rename(id,title),{id,title});assert.ok(result.ok,JSON.stringify(result)); }
 const rows=()=>page.locator('[class*="_searchResultRow"]');
