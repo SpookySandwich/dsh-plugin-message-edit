@@ -83,7 +83,7 @@ try {
     await row(target).getByText(/^(Completed|Unread)$/).waitFor({ state: 'hidden' });
     await check(`completion leads to source and native read clears it: ${label}`, { ...observed, after: await status(child) });
   }
-  if (['0.2.3-alpha.1', '0.2.3-alpha.2', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-rc.1'].includes(evidence.host)) {
+  if (!/^0\.2\.[0-2]\b/.test(evidence.host)) {
     await prefs(true, false);
     for (const id of [root, child, sibling, other]) await open(id);
     const failure = await page.request.post(origin + '/qa/followup', { data: { sessionId: child, text: 'QA_FAILED_COMPLETION' } });

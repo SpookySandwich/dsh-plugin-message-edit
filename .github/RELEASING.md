@@ -43,4 +43,6 @@ An uncommitted record cannot enable the exception. Other missing source
 commits fail verification. Published 1.2.0 has npm `gitHead` and uses the normal
 verification path.
 
-For DSH 0.1.5-rc.2, retain plugin 1.1.0. Current source targets DSH 0.2.2-rc.1 (compatible with 0.2.0-rc.2, 0.2.1-rc.2, and 0.2.1-rc.5).
+Leave DSH versions unrestricted in the package manifest. Test new releases with
+`DSH_QA_MODULES` pointing to the host’s `node_modules` and report only versions
+actually tested. For DSH 0.1.5-rc.2, retain plugin 1.1.0.

@@ -17,6 +17,10 @@ try {
   const [pack] = JSON.parse(result.stdout);
   const files = new Map(pack.files.map(file => [file.path, file.size]));
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.engines?.dsh, undefined, 'Leave DSH versions unrestricted');
+  for (const name of Object.keys(pkg.peerDependencies ?? {})) {
+    assert.doesNotMatch(name, /^@deepseek-ai\/dsh(?:-|$)/, 'DSH also checks peer versions on startup');
+  }
   const syntax = spawnSync(process.execPath, ['--check', join(root, pkg.main)], { encoding: 'utf8' });
   assert.equal(syntax.status, 0, syntax.error?.message || syntax.stderr);
   const required = new Set([
