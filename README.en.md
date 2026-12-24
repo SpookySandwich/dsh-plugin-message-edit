@@ -21,3 +21,10 @@ Hover over a message and click the pencil. While editing, you can also remove or
 You can group all versions into one sidebar entry under **Settings → Message Edit**.
 
 Based in part on Moeblack’s [dsh-message-edit](https://github.com/Moeblack/dsh-message-edit) ([MIT](LICENSE)).
+
+## Appearance
+
+Once a user message settles, this plugin renders the bubble itself and follows the DSH theme:
+
+- Text uses `--dsh-content-font-size` (18px fallback), so **Settings → Appearance → Font size** applies to finalized user messages and the inline editor alike.
+- The bubble uses a pale tint of DSH's blue accent (`--dsw-alias-accent-primary` at 12%), closer to the native optimistic echo shown while a message is being sent.

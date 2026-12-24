@@ -1178,7 +1178,7 @@ const CSS = [
   '.mtx-edit-btn{flex:none;margin-top:8px;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;opacity:0;transition:opacity 120ms ease,background 120ms ease}',
   '.mtx-row:hover .mtx-edit-btn{opacity:1}',
   '.mtx-edit-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
-  '.mtx-bubble{background:var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14));border-radius:16px;padding:10px 16px;font-size:15px;line-height:26px;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}',
+  '.mtx-bubble{background:color-mix(in srgb,var(--dsw-alias-accent-primary,#4b8dff) 12%,transparent);border-radius:16px;padding:10px 16px;font-size:var(--dsh-content-font-size,18px);line-height:1.7;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}',
   '.mtx-img{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-top:4px}',
   '.mtx-thumbs{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:8px}',
   '.mtx-thumb{display:block;max-width:100%;border:0;padding:0;background:none;cursor:zoom-in}',
@@ -1186,8 +1186,8 @@ const CSS = [
 
   // Inline editor, ChatGPT-style: the bubble grows into an editing surface
   // with Cancel / Send below-right.
-  '.mtx-editor{width:min(85%,720px);background:var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14));border-radius:16px;padding:12px 16px;display:flex;flex-direction:column;gap:10px}',
-  '.mtx-textarea{width:100%;min-height:72px;resize:vertical;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:15px;line-height:26px}',
+  '.mtx-editor{width:min(85%,720px);background:color-mix(in srgb,var(--dsw-alias-accent-primary,#4b8dff) 12%,transparent);border-radius:16px;padding:12px 16px;display:flex;flex-direction:column;gap:10px}',
+  '.mtx-textarea{width:100%;min-height:72px;resize:vertical;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:var(--dsh-content-font-size,18px);line-height:1.7}',
   '.mtx-editor-actions{display:flex;justify-content:flex-end;gap:8px}',
   // Attachments being edited sit above the text, as the bubble shows them; the
   // add-image control sits at the left of the bottom row in every style.
