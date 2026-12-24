@@ -21,3 +21,10 @@ dsh plugin --profile web add dsh-plugin-message-edit
 在 **设置 → 消息编辑** 里，可以把同一对话的多个版本合并成一个侧栏入口。
 
 部分代码来自 Moeblack 的 [dsh-message-edit](https://github.com/Moeblack/dsh-message-edit) ([MIT](LICENSE))。
+
+## 外观
+
+用户消息落定后由本插件复刻气泡，外观跟随 DSH 主题：
+
+- 字号读取 `--dsh-content-font-size`（缺省 18px），修改「设置 → 外观 → 字体大小」会同步生效；内联编辑输入框同样使用该字号。
+- 气泡底色使用 DSH 品牌蓝的淡色底（`--dsw-alias-accent-primary` 12%），与发送时的原生回显保持相近观感。
