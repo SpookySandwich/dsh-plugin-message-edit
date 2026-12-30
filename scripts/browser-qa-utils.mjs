@@ -91,6 +91,47 @@ export async function closeSettings(page) {
   await (await own.count() > 0 ? own.last() : page.getByRole('button', { name: 'Close', exact: true })).click();
 }
 
+// The sidebar's search box, named "Search session names" before DSH 0.4.
+export function searchBox(page) {
+  return page.getByPlaceholder(/^Search (session names|sessions)$/);
+}
+
+// Count the sidebar's host searches in __qa.searchCalls and __qa.searchDone, and
+// ask the host directly with __qa.search(query). DSH 0.4 streams results, and
+// repeats a search while its index is still being built; earlier hosts answer
+// with one page.
+export async function watchSearch(page) {
+  await page.evaluate(() => {
+    const qa = window.__qa, sessions = qa.ctx.get('sessions');
+    qa.searchCalls = 0; qa.searchDone = 0;
+    if (typeof sessions.searchStream === 'function') {
+      const stream = sessions.searchStream.bind(sessions);
+      qa.search = async query => {
+        for (const deadline = performance.now() + 30000; ;) {
+          const items = [];
+          let end;
+          for await (const frame of stream({ query, archived: 'include' }, new AbortController().signal)) {
+            if (frame.type === 'matches') items.push(...frame.items); else end = frame;
+          }
+          if (end.complete || performance.now() > deadline) return { ok: end.available, complete: end.complete, items };
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      };
+      sessions.searchStream = async function* (request, signal) {
+        if (!request.continuation) qa.searchCalls++;
+        try { yield* stream(request, signal); } finally { qa.searchDone++; }
+      };
+      return;
+    }
+    const search = sessions.search.bind(sessions);
+    qa.search = async query => {
+      const result = await search(query, new AbortController().signal);
+      return result.ok ? result : { ok: false, error: { name: result.error.name, message: result.error.message, code: result.error.code } };
+    };
+    sessions.search = async (...args) => { qa.searchCalls++; try { return await search(...args); } finally { qa.searchDone++; } };
+  });
+}
+
 export async function settleTree(page) {
   await page.locator('.mtx-card').first().waitFor();
   await page.evaluate(() => new Promise((resolve, reject) => {

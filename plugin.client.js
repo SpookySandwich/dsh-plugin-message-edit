@@ -270,6 +270,12 @@ function sidebarWorkspaces(state, list) {
   };
 }
 
+// The content a search row displays. DSH 0.4 also reports title matches as hits,
+// and shows the workspace for them instead of their excerpt.
+function shownSnippet(item) {
+  return item.field === 'title' ? undefined : item.snippet;
+}
+
 function sidebarSearch(result, list, workspaces, archivedFilter, query = '', targets) {
   if (!result?.items) return result;
   // The native title/id search sees the projected originals only. Preserve
@@ -308,11 +314,11 @@ function sidebarSearch(result, list, workspaces, archivedFilter, query = '', tar
     // (including a native local root match that is absent from Host results).
     if (!live.length && ordinary && !archived.has(sessionId)) return { sessionId };
     const candidates = live.length ? live : matches;
-    const item = candidates.find(item => item.snippet) || candidates[0];
+    const item = candidates.find(shownSnippet) || candidates[0];
     // A shared title alone does not express a request to change versions.
     // Any displayed content snippet selects its source, including the root.
     // Without one, only a hidden-only match selects a particular version.
-    if (item.snippet || (item.sessionId !== sessionId && !ordinary)) targets.set(sessionId, item.sessionId);
+    if (shownSnippet(item) || (item.sessionId !== sessionId && !ordinary)) targets.set(sessionId, item.sessionId);
     return { ...item, sessionId };
   }) };
 }
@@ -329,11 +335,20 @@ function installSidebarGrouping(slots) {
       const searchRequest = React.useRef(null);
       const workspaces = props.useWorkspaces(state => state);
       const latestView = React.useRef(null);
+      const groupedArchive = React.useRef([]);
       const archivedFilter = props.useStore ? props.useStore(state => state.archivedFilter ?? 'default') : 'default';
       const archiveKey = JSON.stringify([...workspaces.archivedSessionIds].sort());
       const statuses = props.useSessionStatus ? props.useSessionStatus(state => state) : null;
       const grouped = React.useMemo(() => sidebarList(list), [list]);
-      const groupedWorkspaces = React.useMemo(() => sidebarWorkspaces(workspaces, list), [workspaces, list]);
+      const groupedWorkspaces = React.useMemo(() => {
+        const state = sidebarWorkspaces(workspaces, list);
+        // DSH 0.4 starts its search over when it is given another archive list,
+        // so pass the same one until its contents change.
+        const last = groupedArchive.current, next = state.archivedSessionIds;
+        if (last.length === next.length && last.every((id, i) => id === next[i])) return { ...state, archivedSessionIds: last };
+        groupedArchive.current = next;
+        return state;
+      }, [workspaces, list]);
       const attention = React.useMemo(() => sidebarAttention(statuses, list, workspaces), [statuses, list, workspaces]);
       const groupedStatuses = React.useMemo(() => sidebarStatuses(statuses, list, attention, workspaces), [statuses, list, attention, workspaces]);
       latestView.current = { list, workspaces, attention };
@@ -395,17 +410,108 @@ function installSidebarGrouping(slots) {
       // Native search clears its results whenever this callback changes.
       // Catalog/status updates must not restart an otherwise unchanged query;
       // archive membership/filter changes must remove newly hidden snippets.
-      const searchSessions = React.useCallback(async (...args) => {
-        const request = { signal: args[1], targets: new Map() };
+      const searchSessions = React.useCallback((input, signal) => {
+        // DSH 0.4 asks with a request object and reads a stream of result
+        // batches; earlier hosts ask with the query and await one page.
+        const streamed = typeof input === 'object';
+        const query = streamed ? input.query : input;
+        const targets = new Map();
+        const previous = searchRequest.current;
+        // More results and refreshes of one query keep the listed rows, and so
+        // the versions they open, until the new batch is complete.
+        const continuing = streamed && input.continuation && previous?.query === query;
+        const listed = continuing ? previous.targets : targets;
+        const request = { signal, query, targets: listed, rows: continuing ? previous.rows : new Map() };
         searchRequest.current = request;
-        const project = result => sidebarSearch(result, latestView.current.list, latestView.current.workspaces, archivedFilter, args[0], request.targets);
-        try { return project(await props.searchSessions(...args)); }
-        catch (error) {
-          if (args[1]?.aborted) throw error;
-          const local = project({ items: [], hasMore: false });
-          if (!local.items.length) throw error;
-          return local;
+        const project = result => {
+          targets.clear();
+          return sidebarSearch(result, latestView.current.list, latestView.current.workspaces, archivedFilter, query, targets);
+        };
+        async function page() {
+          try { return project(await props.searchSessions(query, signal)); }
+          catch (error) {
+            if (signal?.aborted) throw error;
+            const local = project({ items: [], hasMore: false });
+            if (!local.items.length) throw error;
+            return local;
+          }
         }
+        async function* frames() {
+          const seen = new Set(input.seen);
+          const hits = [];
+          const { list, workspaces } = latestView.current;
+          const archived = new Set(workspaces.archivedSessionIds);
+          const previousRows = new Map([...request.rows].filter(([id]) => seen.has(id)));
+          const canReplace = new Set();
+          const consumed = new Set();
+          for (const id of seen) {
+            const family = [id, ...familyMembers(id, list)];
+            // A listed family is complete unless its active original is showing
+            // an archived hit. Leave its active versions eligible for More.
+            if (archivedFilter === 'show' && previousRows.has(id) && !archived.has(id) && archived.has(listed.get(id))) {
+              canReplace.add(id);
+              for (const member of family) if (archived.has(member)) consumed.add(member);
+            } else {
+              for (const member of family) consumed.add(member);
+            }
+          }
+          let projected, replacements;
+          const matches = () => {
+            const { items } = project({ items: hits });
+            replacements = items.filter(item => canReplace.has(item.sessionId)
+              && !latestView.current.workspaces.archivedSessionIds.includes(targets.get(item.sessionId) ?? item.sessionId));
+            const replacing = new Set(replacements.map(item => item.sessionId));
+            for (const id of seen) if (!replacing.has(id)) targets.delete(id);
+            return { type: 'matches', items: items.filter(item => !seen.has(item.sessionId)) };
+          };
+          let next = input.seen ? { ...input, seen: [...consumed] } : input;
+          try {
+            while (next && !signal?.aborted) {
+              const current = next;
+              next = null;
+              for await (const frame of props.searchSessions(current, signal)) {
+                if (signal?.aborted) return;
+                if (frame.type === 'matches') {
+                  hits.push(...frame.items);
+                  projected = matches();
+                  yield projected;
+                  continue;
+                }
+                // Names and IDs of hidden versions match without any host hit.
+                if (!projected) {
+                  projected = matches();
+                  yield projected;
+                }
+                // DSH hides More when this page adds no rows, even if it
+                // updates an earlier row. Advance using the raw session IDs.
+                if (!projected.items.length && frame.hasMore && frame.available) {
+                  const previousSize = consumed.size;
+                  for (const item of hits) consumed.add(item.sessionId);
+                  if (consumed.size > previousSize) {
+                    next = { ...input, expanded: true, continuation: true, seen: [...consumed] };
+                    break;
+                  }
+                }
+                const nextTargets = new Map([...listed].filter(([id]) => seen.has(id)));
+                for (const item of replacements) {
+                  const { sessionId, title, field, snippet, highlights } = item;
+                  // DSH retains the earlier object and ignores later duplicate
+                  // IDs. Update that object before the done frame renders it.
+                  Object.assign(previousRows.get(sessionId), { title, field, snippet, highlights });
+                  nextTargets.delete(sessionId);
+                }
+                request.targets = new Map([...nextTargets, ...targets]);
+                request.rows = new Map([...previousRows, ...projected.items.map(item => [item.sessionId, item])]);
+                yield frame;
+                return;
+              }
+            }
+          } catch (error) {
+            if (!signal?.aborted && !hits.length) yield matches();
+            throw error;
+          }
+        }
+        return streamed ? frames() : page();
       }, [props.searchSessions, archivedFilter, archiveKey]);
       return React.createElement(Original, prefs.foldSidebar ? { ...props, useSessions, useWorkspaces,
         ...(props.useSessionStatus ? { useSessionStatus } : {}), open, searchSessions } : props);
@@ -1171,14 +1277,16 @@ function flashTurn(sessionId, turn, tries) {
 
 const CSS = [
   // User bubble replica: right-aligned rounded panel like the host's, with a
-  // hover-revealed edit control to its left, ChatGPT-style.
+  // hover-revealed edit control to its left, ChatGPT-style. Surface, corners
+  // and text follow the tokens of DSH's own bubble, which shows the message
+  // while it is being sent, so nothing changes when this one takes its place.
   '.mtx-row{display:flex;flex-direction:column;align-items:flex-end;gap:6px}',
   '.mtx-line{display:flex;align-items:flex-start;gap:8px;max-width:min(85%,720px)}',
   '.mtx-native-images{display:flex;justify-content:flex-end;width:100%;min-width:0}',
   '.mtx-edit-btn{flex:none;margin-top:8px;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;opacity:0;transition:opacity 120ms ease,background 120ms ease}',
   '.mtx-row:hover .mtx-edit-btn{opacity:1}',
   '.mtx-edit-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
-  '.mtx-bubble{background:var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14));border-radius:16px;padding:10px 16px;font-size:15px;line-height:26px;color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}',
+  '.mtx-bubble{background:var(--dsw-specific-bubble,var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14)));border-radius:var(--dsw-radius-xl,16px);padding:10px 16px;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));color:var(--dsw-alias-label-primary);white-space:pre-wrap;overflow-wrap:anywhere}',
   '.mtx-img{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-top:4px}',
   '.mtx-thumbs{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:8px}',
   '.mtx-thumb{display:block;max-width:100%;border:0;padding:0;background:none;cursor:zoom-in}',
@@ -1186,8 +1294,8 @@ const CSS = [
 
   // Inline editor, ChatGPT-style: the bubble grows into an editing surface
   // with Cancel / Send below-right.
-  '.mtx-editor{width:min(85%,720px);background:var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14));border-radius:16px;padding:12px 16px;display:flex;flex-direction:column;gap:10px}',
-  '.mtx-textarea{width:100%;min-height:72px;resize:vertical;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:15px;line-height:26px}',
+  '.mtx-editor{width:min(85%,720px);background:var(--dsw-specific-bubble,var(--dsw-alias-interactive-bg-hover,rgba(140,140,150,.14)));border-radius:var(--dsw-radius-xl,16px);padding:12px 16px;display:flex;flex-direction:column;gap:10px}',
+  '.mtx-textarea{width:100%;min-height:72px;resize:vertical;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px))}',
   '.mtx-editor-actions{display:flex;justify-content:flex-end;gap:8px}',
   // Attachments being edited sit above the text, as the bubble shows them; the
   // add-image control sits at the left of the bottom row in every style.
@@ -1243,8 +1351,9 @@ const CSS = [
   '.mtx-error{font-size:12px;color:var(--dsw-alias-status-error,#e5484d)}',
   '.mtx-graph .mtx-error{position:absolute;left:14px;top:16px;z-index:4}',
 
-  // Flash highlight when a graph click lands on its message.
-  '@keyframes mtx-flash-kf{0%,55%{background:color-mix(in srgb,var(--dsw-alias-accent-primary,#4b8dff) 22%,transparent)}100%{background:transparent}}',
+  // Flash highlight when a graph click lands on its message; it fades back to
+  // the bubble's own surface.
+  '@keyframes mtx-flash-kf{0%,55%{background:color-mix(in srgb,var(--dsw-alias-accent-primary,#4b8dff) 22%,transparent)}}',
   '.mtx-flash .mtx-bubble{animation:mtx-flash-kf 1.4s ease-out}',
 
   /* ---- action row, below the bubble ------------------------------------ */

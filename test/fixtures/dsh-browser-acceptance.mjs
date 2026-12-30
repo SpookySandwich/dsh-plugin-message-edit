@@ -63,7 +63,9 @@ export async function apply(ctx) {
         }
         result = { workspaceId: workspace.id };
       } else if (action === 'detach-root' || action === 'attach-root') {
-        const workspace = ctx.workspaceRegistry.list().find(w => w.path === parent.session.header.cwd);
+        // From DSH 0.4 a workspace's folders belong to its environment.
+        const folder = w => w.path ?? ctx.workspaceRegistry.environments.mainDirectory(w.defaultEnvironmentId);
+        const workspace = ctx.workspaceRegistry.list().find(w => folder(w) === parent.session.header.cwd);
         assert.ok(workspace);
         await workspace[action === 'detach-root' ? 'detachSession' : 'attachSession'](sessionId);
         result = { workspaceId: workspace.id };

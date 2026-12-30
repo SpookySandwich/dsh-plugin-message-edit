@@ -1,8 +1,8 @@
-// Official default (content index disabled), after restarting the owned home.
+// Content index disabled (the official default before DSH 0.4), after restarting the owned home.
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings, searchBox, watchSearch } from './browser-qa-utils.mjs';
 const qa = await launchQA('sidebar-fts-off');
 const { page, out, origin } = qa;
 const family = JSON.parse(await readFile(join(out, 'family.json'), 'utf8'));
@@ -21,18 +21,20 @@ async function preferences(fold, remember) {
 async function rename(id,title) { const result=await page.evaluate(({id,title})=>window.__qa.ctx.get('sessions').manager.rename(id,title),{id,title});assert.ok(result.ok,JSON.stringify(result)); }
 const rows=()=>page.locator('[class*="_searchResultRow"]');
 async function search(query) {
-  const input=page.getByPlaceholder('Search session names');if(!await input.isVisible())await page.getByRole('button',{name:'Search sessions',exact:true}).click();
-  const n=await page.evaluate(()=>window.__qa.done);await input.fill(query);await page.waitForFunction(n=>window.__qa.done>n,n);
+  const input=searchBox(page);if(!await input.isVisible())await page.getByRole('button',{name:'Search sessions',exact:true}).click();
+  const n=await page.evaluate(()=>window.__qa.searchDone);await input.fill(query);await page.waitForFunction(n=>window.__qa.searchDone>n,n);
   // Wait for the host's pending search state to settle as well as its RPC.
-  await page.waitForFunction(()=>!document.querySelector('[class*="_searchLoading"]'));
+  await page.waitForFunction(()=>!document.querySelector('[class*="_searchLoading"],[class*="_searchTail"]'));
 }
-async function clear() { const input=page.getByPlaceholder('Search session names');if(await input.isVisible()){await input.fill('');await input.press('Escape');} }
+async function clear() { const input=searchBox(page);if(await input.isVisible()){await input.fill('');await input.press('Escape');} }
 try {
-  const preflight=await page.evaluate(async()=>{const result=await window.__qa.ctx.get('sessions').search('Original first',new AbortController().signal);
-    return result.ok ? result : {ok:false,error:{name:result.error.name,message:result.error.message,code:result.error.code}};});
-  assert.equal(preflight.ok,false);assert.match(JSON.stringify(preflight),/SESSION_QUERY_SEARCH_DISABLED|search.disabled|search is disabled/i);
-  await check('official default content search is disabled',{preflight});
-  await page.evaluate(()=>{const qa=window.__qa,s=qa.ctx.get('sessions'),f=s.search.bind(s);qa.done=0;s.search=async(...args)=>{try{return await f(...args);}finally{qa.done++;}};});
+  await watchSearch(page);
+  const preflight=await page.evaluate(()=>window.__qa.search('Original first'));
+  assert.equal(preflight.ok,false);
+  // DSH 0.4 ends such a search without results; earlier hosts refuse it.
+  if(preflight.error)assert.match(JSON.stringify(preflight),/SESSION_QUERY_SEARCH_DISABLED|search.disabled|search is disabled/i);
+  else assert.deepEqual(preflight.items,[]);
+  await check('content search is disabled',{preflight});
   const state=await(await page.request.get(origin+'/qa/state')).json();
   for(const id of [child,nested,retry])assert.ok(state.sessions.find(s=>s.header.id===id)?.events.some(e=>e.type==='message-tree/version'&&e.data.sessionId===id));
   const tree=await(await page.request.get(origin+'/message-tree?sessionId='+nested)).json();

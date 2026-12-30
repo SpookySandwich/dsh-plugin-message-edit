@@ -839,6 +839,18 @@ test('archive membership and visibility refresh search, while unchanged archive 
   assert.deepEqual(Array.from((await shown('query', new AbortController().signal)).items, item => item.sessionId), ['root', 'other']);
 });
 
+test('background catalog updates keep the projected archive list, which DSH 0.4 searches again for when it changes', () => {
+  const h = setup();
+  h.workspace.archivedSessionIds = ['nested', 'other'];
+  const archive = () => h.render().useWorkspaces(state => state.archivedSessionIds);
+  const first = archive();
+  assert.deepEqual(Array.from(first), ['other']);
+  h.list = { ...h.list, byId: { ...h.list.byId, child: { ...h.list.byId.child, updatedAt: 99, running: false } } };
+  assert.equal(archive(), first);
+  h.workspace.archivedSessionIds = ['nested', 'other', 'orphan'];
+  assert.deepEqual(Array.from(archive()), ['other', 'orphan']);
+});
+
 test('pending search uses the current archive membership when results arrive', async () => {
   const h = setup({ foldSidebar: true, rememberPath: false });
   let resolve;
@@ -852,6 +864,220 @@ test('pending search uses the current archive membership when results arrive', a
   assert.equal(result.items[0].snippet, 'live needle');
   props.open('root');
   assert.deepEqual(h.opens, ['nested']);
+});
+
+// DSH 0.4: searchSessions takes a request and returns an async iterable of
+// `matches` batches and one `done` frame, whose items carry the matched field.
+function stream(h, ...runs) {
+  const requests = [];
+  h.props.searchSessions = async function* (request, signal) {
+    requests.push(request);
+    for (const frame of runs[requests.length - 1]) {
+      if (frame instanceof Error) throw frame;
+      if (signal?.aborted) return;
+      yield Array.isArray(frame) ? { type: 'matches', items: frame } : frame;
+    }
+  };
+  return requests;
+}
+const done = (extra = {}) => ({ type: 'done', hasMore: false, available: true, complete: true, ...extra });
+const hit = (sessionId, snippet, field = 'assistant') => ({ sessionId, field, snippet, highlights: [{ start: 0, end: 1 }] });
+// WorkspaceBrowser keys streamed items by session, so a later one replaces an earlier one in place.
+async function drain(frames, rows = new Map()) {
+  let last;
+  for await (const frame of frames) {
+    if (frame.type === 'matches') for (const item of frame.items) rows.set(item.sessionId, item);
+    last = frame;
+  }
+  return { rows: [...rows.values()].map(item => [item.sessionId, item.snippet]), done: last };
+}
+
+test('streamed search merges versions into one row and opens the version its excerpt came from', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = [];
+  const requests = stream(h, [[hit('child', 'child excerpt')], [hit('other', 'other excerpt'), hit('root', 'root excerpt')], done({ hasMore: true })]);
+  const props = h.render();
+  const request = { query: 'excerpt', archived: 'exclude' };
+  const result = await drain(props.searchSessions(request, new AbortController().signal));
+  assert.deepEqual(result.rows, [['root', 'child excerpt'], ['other', 'other excerpt']]);
+  assert.deepEqual({ ...result.done }, done({ hasMore: true }));
+  assert.deepEqual(requests.map(sent => ({ ...sent })), [request], 'The native request reaches the host unchanged');
+  props.open('root');
+  assert.deepEqual(h.opens, ['child']);
+});
+
+test('a streamed title match is not displayed content: a shared title keeps ordinary navigation, a hidden one opens its version', async () => {
+  for (const [title, expected] of [['Shared title', 'root'], ['Different original', 'child']]) {
+    const h = setup({ foldSidebar: true, openVersion: 'root' });
+    h.workspace.archivedSessionIds = [];
+    h.list.byId.root.title = title;
+    h.list.byId.child.title = 'Shared title';
+    stream(h, [[hit('child', 'Shared title', 'title')], done()]);
+    const props = h.render();
+    const result = await drain(props.searchSessions({ query: 'shared title' }, new AbortController().signal));
+    assert.deepEqual(result.rows.map(([id]) => id), ['root']);
+    props.open('root');
+    assert.deepEqual(h.opens, [expected], title);
+  }
+  // Content found later in the stream replaces the title match, and its target.
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = [];
+  h.list.byId.child.title = 'needle';
+  stream(h, [[hit('child', 'needle', 'title')], [hit('nested', 'a needle in content')], done()]);
+  const props = h.render();
+  const result = await drain(props.searchSessions({ query: 'needle' }, new AbortController().signal));
+  assert.deepEqual(result.rows, [['root', 'a needle in content']]);
+  props.open('root');
+  assert.deepEqual(h.opens, ['nested']);
+});
+
+test('streamed search finds hidden versions by name or ID without a host hit, without an index and after a failure', async () => {
+  for (const query of ['special branch', 'child']) for (const run of [[done()], [done({ available: false })], [new Error('index offline')]]) {
+    const h = setup({ foldSidebar: true, openVersion: 'root' });
+    h.list.byId.child.title = 'Special branch title';
+    stream(h, run);
+    const props = h.render(), rows = new Map();
+    const search = drain(props.searchSessions({ query }, new AbortController().signal), rows);
+    if (run[0] instanceof Error) await assert.rejects(search, /index offline/, 'DSH reports the failure itself');
+    else assert.deepEqual({ ...(await search).done }, run[0]);
+    assert.deepEqual([...rows.keys()], ['root']);
+    props.open('root');
+    assert.deepEqual(h.opens, ['child']);
+  }
+});
+
+test('more streamed results skip every version of the listed rows and keep the versions those rows open', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = [];
+  h.list.byId.child.title = 'needle';
+  const requests = stream(h, [[hit('nested', 'first page')], done({ hasMore: true })], [[hit('other', 'second page')], done()]);
+  const props = h.render();
+  const first = new AbortController();
+  await drain(props.searchSessions({ query: 'needle' }, first.signal));
+  first.abort();
+  const more = props.searchSessions({ query: 'needle', expanded: true, seen: ['root'], continuation: true }, new AbortController().signal);
+  const result = await drain(more);
+  assert.deepEqual(result.rows, [['other', 'second page']], 'The listed family is not repeated, not even by a hidden title');
+  assert.deepEqual([...requests[1].seen].sort(), ['child', 'nested', 'root']);
+  assert.equal(requests[1].expanded, true);
+  props.open('root');
+  assert.deepEqual(h.opens, ['nested']);
+});
+
+test('streamed search advances across hidden pages using raw session IDs and opens the visible matching version', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = ['root'];
+  h.list.ids.push('other-version');
+  h.list.byId['other-version'] = { id: 'other-version', title: 'other-version', parentId: 'other' };
+  const hiddenPage = done({ hasMore: true });
+  const requests = stream(h, [[hit('child', 'hidden first')], hiddenPage],
+    [[hit('nested', 'hidden second')], hiddenPage], [[hit('other-version', 'visible match')], done()]);
+  const props = h.render();
+  const input = { query: 'content', archived: 'exclude' };
+  const result = await drain(props.searchSessions(input, new AbortController().signal));
+  assert.deepEqual(result.rows, [['other', 'visible match']]);
+  assert.deepEqual(result.done, done());
+  assert.deepEqual(requests.map(({ seen, ...request }) => ({ ...request, ...(seen && { seen: [...seen] }) })), [
+    input,
+    { ...input, expanded: true, continuation: true, seen: ['child'] },
+    { ...input, expanded: true, continuation: true, seen: ['child', 'nested'] },
+  ]);
+  props.open('other');
+  assert.deepEqual(h.opens, ['other-version']);
+});
+
+test('streamed search stops when hidden pages are exhausted or the host repeats excluded hits', async () => {
+  for (const second of [[done()], [[hit('child', 'repeated')], done({ hasMore: true })]]) {
+    const h = setup();
+    h.workspace.archivedSessionIds = ['root'];
+    const requests = stream(h, [[hit('child', 'hidden first')], done({ hasMore: true })], second);
+    const result = await drain(h.render().searchSessions({ query: 'content' }, new AbortController().signal));
+    assert.deepEqual(result.rows, []);
+    assert.equal(result.done, second.at(-1));
+    assert.equal(requests.length, 2);
+  }
+});
+
+test('Show archived updates an earlier row when More finds an active sibling', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  h.workspace.archivedSessionIds = ['child'];
+  h.viewState.archivedFilter = 'show';
+  const requests = stream(h, [[hit('child', 'archived excerpt')], done({ hasMore: true })],
+    [[hit('nested', 'active excerpt', 'user')], done({ hasMore: true })], [[hit('other', 'other excerpt')], done()]);
+  const props = h.render(), rows = new Map();
+  const input = { query: 'excerpt', archived: 'include' };
+  await drain(props.searchSessions(input, new AbortController().signal), rows);
+  const before = rows.get('root');
+  assert.equal(before.snippet, 'archived excerpt');
+  const more = { ...input, seen: ['root'], expanded: true, continuation: true };
+  const added = await drain(props.searchSessions(more, new AbortController().signal));
+  assert.deepEqual([...requests[1].seen], ['child']);
+  assert.deepEqual([...requests[2].seen], ['child', 'nested']);
+  assert.deepEqual(added.rows, [['other', 'other excerpt']], 'DSH retains its earlier row object');
+  assert.equal(before.snippet, 'active excerpt');
+  assert.equal(before.field, 'user');
+  props.open('root');
+  assert.deepEqual(h.opens, ['nested']);
+});
+
+test('Show archived preserves the earlier excerpt and notification when no active sibling matches', async () => {
+  const h = setup();
+  h.workspace.archivedSessionIds = ['child'];
+  h.viewState.archivedFilter = 'show';
+  let notifications = 0;
+  h.props.notifyArchivedNotOpenable = () => notifications++;
+  stream(h, [[hit('child', 'archived excerpt')], done({ hasMore: true })], [done()]);
+  const props = h.render(), rows = new Map();
+  const input = { query: 'excerpt', archived: 'include' };
+  await drain(props.searchSessions(input, new AbortController().signal), rows);
+  await drain(props.searchSessions({ ...input, seen: ['root'], expanded: true, continuation: true }, new AbortController().signal), rows);
+  assert.equal(rows.get('root').snippet, 'archived excerpt');
+  props.open('root');
+  assert.equal(notifications, 1);
+  assert.deepEqual(h.opens, []);
+});
+
+test('a refresh while DSH is still indexing keeps the listed target until it completes, then replaces it', async () => {
+  for (const click of ['during', 'after']) {
+    const h = setup({ foldSidebar: true, openVersion: 'root' });
+    h.workspace.archivedSessionIds = [];
+    stream(h, [[hit('child', 'old')], done({ complete: false })], [[hit('nested', 'new')], done()]);
+    const props = h.render(), { signal } = new AbortController();
+    await drain(props.searchSessions({ query: 'words' }, signal));
+    const refresh = props.searchSessions({ query: 'words', continuation: true }, signal)[Symbol.asyncIterator]();
+    await refresh.next();
+    if (click === 'after') await refresh.next();
+    props.open('root');
+    assert.deepEqual(h.opens, [click === 'after' ? 'nested' : 'child']);
+    // A click ends the search: what still arrives cannot redirect a later one.
+    while (!(await refresh.next()).done);
+    props.open('root');
+    assert.equal(h.opens.at(-1), 'root');
+  }
+});
+
+test('a cancelled streamed search is passed on as it is, and streamed archive visibility follows the filter', async () => {
+  const h = setup({ foldSidebar: true, openVersion: 'root' });
+  const controller = new AbortController();
+  h.props.searchSessions = async function* () { controller.abort(); throw new Error('cancelled'); };
+  const rows = new Map();
+  await assert.rejects(drain(h.render().searchSessions({ query: 'child' }, controller.signal), rows), /cancelled/);
+  assert.equal(rows.size, 0);
+  h.workspace.archivedSessionIds = ['child'];
+  h.viewState.archivedFilter = 'show';
+  stream(h, [[hit('child', 'archived match')], [hit('nested', 'live match')], done()]);
+  const props = h.render();
+  const result = await drain(props.searchSessions({ query: 'match', archived: 'include' }, new AbortController().signal));
+  assert.deepEqual(result.rows, [['root', 'live match']], 'A later live match replaces an archived one');
+  props.open('root');
+  assert.deepEqual(h.opens, ['nested']);
+  // The index also folds accents, so it can name an original the query does not literally match.
+  h.list.byId.root.title = 'Café notes';
+  stream(h, [[hit('child', 'archived cafe')], [hit('root', 'Café notes', 'title')], done()]);
+  const folded = h.render();
+  await drain(folded.searchSessions({ query: 'cafe', archived: 'include' }, new AbortController().signal));
+  folded.open('root');
+  assert.deepEqual(h.opens, ['nested', 'root'], 'The archived version it replaced is no longer the target');
 });
 
 test('cancelled search leaves a remembered sibling intact and grouping off delegates archive policy unchanged', async () => {

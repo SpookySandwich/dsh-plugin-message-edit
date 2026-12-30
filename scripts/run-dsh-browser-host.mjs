@@ -23,9 +23,14 @@ await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'message-e
     ...(chatImport ? ['@deepseek-ai/dsh-deepseek-chat-import'] : [])] } } }));
 for (const name of ['dsh-acceptance.mjs', 'dsh-browser-acceptance.mjs'])
   await copyFile(join(root, 'test/fixtures', name), join(profile, name));
+// DSH 0.4 searches content through its own index, on by default; earlier hosts
+// open the index of session-query-sqlite only when asked to.
+const searchIndex = existsSync(join(modules, '@deepseek-ai/dsh-session-search-sqlite/package.json'));
+const searchPatch = process.env.DSH_QA_FTS === 'off'
+  ? (searchIndex ? '- id: session-search-sqlite\n  disabled: true\n' : '')
+  : (searchIndex ? '' : '- id: session-query-sqlite\n  config:\n    path: ":memory:"\n    openAt: first-search\n');
 await writeFile(join(profile, 'cordis.patch.yml'), '- insert:\n    - id: offline-qa\n      name: ./dsh-browser-acceptance.mjs\n' +
-  '- id: agent-default-model\n  config:\n    provider: qa-local\n    model: qa-model\n    reasoningEffort: max\n' +
-  (process.env.DSH_QA_FTS === 'off' ? '' : '- id: session-query-sqlite\n  config:\n    path: ":memory:"\n    openAt: first-search\n'));
+  '- id: agent-default-model\n  config:\n    provider: qa-local\n    model: qa-model\n    reasoningEffort: max\n' + searchPatch);
 const runtime = JSON.parse(await readFile(join(modules, '@deepseek-ai/dsh/package.json'), 'utf8'));
 const server = spawn(process.execPath, ['--expose-internals', join(modules, '@deepseek-ai/dsh/lib/bin.js'),
   '--profile', 'web', '--no-open', '--port', process.env.DSH_QA_PORT || '0'], {

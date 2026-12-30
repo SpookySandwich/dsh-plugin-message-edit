@@ -30,17 +30,22 @@ Because DSH session event logs are append-only without native in-session branchi
 - Normalizes DSH sessions through `lib/session-record.js`: current live sessions
   expose `snapshotEvents()`, query snapshots carry their header in `session`,
   and older records expose `events` / `header`. Invalid logs fail explicitly.
-- DSH 0.1.5 branches use `meta.isSeeded` plus `inheritedEventCount`, which must
-  equal the complete constructor seed length. New markers carry their owning
-  `sessionId`; old markers without that field use the legacy inherited cut.
+- Branches use `meta.isSeeded` plus `inheritedEventCount`, the length of the
+  prefix copied from the parent. Markers carry their owning `sessionId`, because
+  versions made up to 1.8.1 counted the marker itself as inherited; old markers
+  without that field use the legacy inherited cut.
   Cold logs use `observeSession(..., { projectionMode: 'none' })` and release
   the observation lease; this restores seeded sessions through the correct API.
 - Registers the `/message-tree` HTTP route on `ctx.webServer`.
 - Owns branch creation transactions (`POST /message-tree`):
   1. Truncates parent events up to the target turn.
-  2. Adds an ignorable `message-tree/version` marker to the constructor seed.
+  2. Marks the inherited cut with `session/end-seed`, as DSH's own forks do, and
+     adds an ignorable `message-tree/version` marker after it.
   3. Creates the agent and clears both inherited inbox queues in its setup,
-     before publication can schedule the rewound original input.
+     before publication can schedule the rewound original input. Hosts from
+     `0.2.3-alpha.4` on store the history through `sessionData.create` and start
+     the agent with `agents.createFromData`; since DSH 0.4 `agents.create` starts
+     empty sessions only. Earlier hosts take the seed in `agents.create`.
   4. Flushes the branch and submits the edited prompt exactly once.
 - Owns graph queries (`GET /message-tree?sessionId=...`):
   - Traverses the session family DAG.
@@ -60,7 +65,7 @@ Because DSH session event logs are append-only without native in-session branchi
 
 DSH sessions are immutable append-only logs. When branching:
 
-1. **Seed Inheritance**: Copy the parent prefix before the edited turn, then add the plugin marker. The full constructor seed is inherited on DSH 0.1.5; the kernel adds its own `session/end-seed` afterwards.
+1. **Seed Inheritance**: Copy the parent prefix before the edited turn, then add `session/end-seed` (`{ "inherited": true }`) and the plugin marker. `inheritedEventCount` and `parentSource.endSeq` both equal the prefix length, which DSH 0.4 requires; `parentSource` is left out when the parent's stored log is shorter.
 2. **Durable Marker**: The seed carries a custom event with explicit child ownership:
    ```json
    {

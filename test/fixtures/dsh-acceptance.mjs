@@ -106,7 +106,7 @@ export async function apply(ctx, config = {}) {
     }));
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ sessions, workspaces: ctx.workspaceRegistry.list().map(workspace => ({
-      id: workspace.id, path: workspace.path, sessionIds: workspace.sessionIds,
+      id: workspace.id, sessionIds: workspace.sessionIds,
     })) }));
     } catch (error) {
       console.error('QA state failed:', error);

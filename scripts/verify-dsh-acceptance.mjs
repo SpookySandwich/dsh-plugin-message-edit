@@ -41,6 +41,14 @@ async function assertTeamModeCarried(sourceId, childId) {
   const [source, child] = [sourceId, childId].map(id => sessions.find(session => session.header.id === id));
   assert.equal(teamMode(child), teamMode(source), `Branch ${childId} must keep the Team mode of ${sourceId}`);
 }
+// A version's own marker follows the end-seed event at its inherited cut.
+function ownMarker(session) {
+  const [cut, marker] = session.events.slice(session.inheritedEventCount);
+  assert.deepEqual([cut.type, cut.data.inherited], ['session/end-seed', true]);
+  assert.equal(marker.type, 'message-tree/version');
+  assert.equal(marker.data.sessionId, session.header.id);
+  return marker;
+}
 const before = await state();
 const isUser = event => event.type === 'user/message' && event.data.source.kind === 'user';
 // On the second invocation this must resume an already persisted seeded child,
@@ -61,9 +69,7 @@ if (phase === 'restart') {
     const users = nested.events.filter(isUser);
     assert.deepEqual(users.map(event => event.data.content[0].text), ['Edited in real DSH; retain both images.', 'Nested turn-two edit.']);
     assert.deepEqual(users[0].data.content.slice(1), root.events.find(isUser).data.content.slice(1));
-    const marker = nested.events[nested.inheritedEventCount - 1];
-    assert.equal(marker.data.sessionId, nested.header.id);
-    assert.equal(marker.data.effect.targetTurn, 2);
+    assert.equal(ownMarker(nested).data.effect.targetTurn, 2);
     assert.equal(teamMode(nested), teamMode(edited));
   }
 }
@@ -91,7 +97,7 @@ for (const id of ['session-qa-live', 'session-qa-cold']) {
   assert.deepEqual(edited.data.content.filter(block => block.type === 'image'), original.data.content.filter(block => block.type === 'image'));
   assert.equal(child.events.filter(isUser).length, 1);
   assert.equal(child.events.filter(event => event.type === 'turn/start').length, 1, 'The inherited inbox must not replay extra turns');
-  assert.equal(child.events[child.inheritedEventCount - 1].data.sessionId, child.header.id);
+  ownMarker(child);
   assert.ok(child.events.findLast(event => event.type === 'assistant/message')?.data.message.content
     .some(block => block.text?.includes('Received 2 images')));
   const preserved = after.sessions.find(session => session.header.id === id).events;
@@ -215,7 +221,7 @@ if (process.env.DSH_QA_IMPORT === '1') {
     assert.equal(user.data.content[blockIndex].text, action === 'edit' ? `Edited imported turn ${turn}` : original.data.content[blockIndex].text);
     assert.deepEqual(user.data.content.filter(block => block.type !== 'text'), original.data.content.filter(block => block.type !== 'text'));
     assert.deepEqual(child.events.slice(0, start.seq), source.events.slice(0, start.seq), 'Preserve the imported tool/image prefix exactly');
-    assert.equal(child.events[child.inheritedEventCount - 1].data.sessionId, child.header.id);
+    ownMarker(child);
     assert.equal(child.events.filter(event => event.type === 'session/end-seed').length, 1);
     assert.equal(child.header.parentSession, id);
     assert.equal(child.header.agentPreset, 'standard', 'Imported branches must record the configured default preset');
@@ -223,7 +229,7 @@ if (process.env.DSH_QA_IMPORT === '1') {
     assert.ok(after.workspaces.some(workspace => workspace.sessionIds.includes(id) && workspace.sessionIds.includes(child.header.id)));
     const header = child.events.findLast(event => event.type === 'request/header').data.header;
     const tools = header.tools.map(tool => tool.name);
-    for (const name of ['read', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'todo_write', 'subagent', 'workflow']) {
+    for (const name of ['read', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'todo_write', 'subagent']) {
       assert.ok(tools.includes(name), `Default preset tool ${name} must be available to imported ${action} turn ${turn}`);
     }
     const route = header.config;

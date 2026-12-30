@@ -79,9 +79,16 @@ fresh checkout before running tests (Node 22.19+ or Node 24; official DSH `0.2.2
   (`approval`/`plan-review`/`question` and unread completion), the three
   open-a-conversation modes and migration from the former remember switch,
   family renames through the native rename dialog, archive-filter search
-  deduplication and target routing, and restoration on plugin unload.
+  deduplication and target routing, DSH 0.4's streamed search (title matches,
+  further pages, refreshes while the index is built, failures), and restoration
+  on plugin unload.
+- `test/client-theme-style.test.mjs`: checks that the settled bubble and the
+  inline editor use the font size, line height, surface and corner tokens of
+  DSH's own user bubble.
 - `test/session-record.test.mjs` and `test/host-compatibility.test.mjs`: cover
-  legacy/current session shapes, live/resumed edit requests, retained images,
+  legacy/current session shapes, branch creation through `agents.create` and
+  through DSH 0.4's Session data, versions made up to 1.8.1 (whose marker counted
+  as inherited), live/resumed edit requests, retained images,
   retry ancestry, nested version markers, cache invalidation, refusing a version
   whose history and prompt exceed the model window (with compaction before and
   inside the edited turn) while allowing one below it whatever output the
@@ -95,7 +102,7 @@ fresh checkout before running tests (Node 22.19+ or Node 24; official DSH `0.2.2
 
 GitHub Actions runs these checks for pull requests and branch pushes, on
 Linux (Node 22 and 24) and Windows (Node 22), plus official DSH host acceptance
-(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, `0.2.3-alpha.2`, `0.2.3-alpha.3`, `0.2.3-alpha.4`, and `0.3.0-rc.1` on Linux and Windows with Node `^24.22.3`; the four latest also run the SQLite store). It also runs:
+(`0.2.0-rc.2`, `0.2.1-rc.2`, `0.2.1-rc.5`, `0.2.2-rc.1`, `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5`, `0.2.3-alpha.2`, `0.2.3-alpha.3`, `0.2.3-alpha.4`, `0.3.0-rc.1`, and `0.4.0-rc.1` on Linux and Windows with Node `^24.22.3`; the five latest also run the SQLite store). It also runs:
 
 ```bash
 npm run check:package
@@ -123,7 +130,7 @@ To add new tests, edit [`test/tree.test.mjs`](file:///D:/dsh-plugin-message-edit
 
 `test/fixtures/dsh-acceptance.mjs` is an offline model adapter and live/cold
 session fixture for the official hosts in the CI matrix above and `0.2.3-alpha.1`.
-DSH `0.2.3-alpha.2` through `0.3.0-rc.1` require Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
+DSH `0.2.3-alpha.2` through `0.4.0-rc.1` require Node `^24.22.3 || >=26.13.1`. The listed `0.2.2`
 hosts and `0.2.3-alpha.1` require Node `>=24.9.0`. Earlier hosts support Node
 `22.19+` or Node `24`. Build `0.2.3-alpha.1` from its tag because its npm package
 fails at startup. Mount the fixture only in a new temporary home whose name

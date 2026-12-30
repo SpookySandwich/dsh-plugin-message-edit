@@ -5,10 +5,12 @@ import { apply } from '../lib/index.js';
 
 // Exercise the public HTTP route with both documented DSH session shapes.
 // Lifecycle/model execution is a double; real-runtime acceptance is separate.
-function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams, tokenMeter, llm, prepare, sessionData, sessionTitle, attachments } = {}) {
+// `forkData` is a DSH 0.4 host: history goes through sessionData.create and agents.createFromData.
+function harness(modern, resumed = false, { imported = false, defaultSelection, agentPresets, agentTeams, tokenMeter, llm, prepare, sessionData, sessionTitle, attachments, forkData = false } = {}) {
   const records = new Map();
   const agents = new Map();
   const creations = [];
+  const openData = new Set();
   const attached = [];
   let reads = 0;
   let resumes = 0;
@@ -55,6 +57,35 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
   sourceAgent.followup(prompt('original'));
   sourceAgent.followup(prompt('later'));
   if (resumed) { root.live = false; agents.delete('source'); }
+  async function start(options) {
+    const parent = records.get(options.meta.parentSession);
+    const cut = modern ? options.inheritedEventCount : options.meta.seedLength;
+    assert.ok(Number.isSafeInteger(cut));
+    assert.deepEqual(options.seed.slice(0, cut), parent.events.slice(0, cut));
+    options.seed.forEach((event, seq) => assert.equal(event.seq, seq));
+    // DSH 0.4 storage: a fork inherits exactly the prefix it shares, and the parent has stored it.
+    if ('parentSource' in options) {
+      assert.deepEqual(options.parentSource, { sessionId: parent.session.id, endSeq: cut });
+      if (modern) assert.ok(cut <= (parent.persistedEventCount ?? parent.events.length), 'SESSION_FORK_PREFIX_NOT_PERSISTED');
+    }
+    creations.push(options);
+    const record = makeSession(options.sessionId, structuredClone(options.seed), options.meta, options.inheritedEventCount);
+    if (modern) {
+      assert.equal(options.meta.isSeeded, true);
+      assert.equal(options.meta.seedLength, undefined);
+      // A seed longer than its inherited prefix marks the cut, once.
+      assert.deepEqual([options.seed[cut].type, options.seed[cut].data], ['session/end-seed', { inherited: true }]);
+      assert.ok(!options.seed.slice(cut + 1).some(event => event.type === 'session/end-seed'));
+    }
+    const agent = agentFor(record, options.agentOptions);
+    // A durable inbox reconstructed from the rewound seed still contains
+    // the old input. Setup must clear it before create publishes the agent.
+    let pending = modern;
+    agent.inbox = { clear() { pending = false; } };
+    await options.setup?.({}, agent);
+    assert.equal(pending, false, 'Inherited pending input must not auto-run');
+    return { agent, async dispose() { records.delete(options.sessionId); agents.delete(options.sessionId); } };
+  }
   const ctx = {
     get(name) { return this[name]; },
     effect(fn) { fn(); },
@@ -64,7 +95,13 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
       flush: async () => {},
       prepare,
     },
-    sessionData,
+    sessionData: !forkData ? sessionData : { ...sessionData,
+      async create(sessionId, meta, history) {
+        const data = { sessionId, meta, history };
+        openData.add(data);
+        return data;
+      },
+    },
     attachments,
     sessionPersistence: {},
     agentPresets,
@@ -97,28 +134,14 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
         record.live = true;
         return { agent: agentFor(record, agentOptions), async dispose() { record.live = false; agents.delete(resumeSessionId); } };
       },
-      async create(options) {
-        const parent = records.get(options.meta.parentSession);
-        assert.equal(options.parentSource.sessionId, parent.session.id);
-        assert.deepEqual(options.seed.slice(0, options.parentSource.endSeq), parent.events.slice(0, options.parentSource.endSeq));
-        creations.push(options);
-        const record = makeSession(options.sessionId, structuredClone(options.seed), options.meta, options.inheritedEventCount);
-        if (modern) {
-          assert.equal(options.meta.isSeeded, true);
-          assert.equal(options.meta.seedLength, undefined);
-          assert.ok(Number.isSafeInteger(options.inheritedEventCount));
-          assert.equal(options.inheritedEventCount, options.seed.length,
-            'DSH 0.1.5 requires the complete constructor seed to be inherited');
-        } else assert.ok(Number.isSafeInteger(options.meta.seedLength));
-        const agent = agentFor(record, options.agentOptions);
-        // A durable inbox reconstructed from the rewound seed still contains
-        // the old input. Setup must clear it before create publishes the agent.
-        let pending = modern;
-        agent.inbox = { clear() { pending = false; } };
-        await options.setup?.({}, agent);
-        assert.equal(pending, false, 'Inherited pending input must not auto-run');
-        return { agent, async dispose() { records.delete(options.sessionId); agents.delete(options.sessionId); } };
+      create: !forkData ? start : async () => {
+        throw new Error('ctx.agents.create() starts an empty Session. Use ctx.agents.createFromData() to import or fork history.');
       },
+      ...!forkData ? {} : { async createFromData(data, { mode, ...options }) {
+        assert.ok(openData.delete(data), 'Data is handed over once');
+        assert.equal(mode, 'create', 'Hosts before 0.4 announce any other mode as a resume');
+        return start({ sessionId: data.sessionId, meta: data.meta, ...data.history, ...options });
+      } },
     },
   };
   apply(ctx);
@@ -133,7 +156,7 @@ function harness(modern, resumed = false, { imported = false, defaultSelection, 
     });
     return { status, body: payload };
   }
-  return { request, records, agents, creations, attached, prompt, append, makeSession, agentFor,
+  return { request, records, agents, creations, openData, attached, prompt, append, makeSession, agentFor,
     get reads() { return reads; }, get resumes() { return resumes; }, get defaultReads() { return defaultReads; } };
 }
 
@@ -199,8 +222,9 @@ for (const resumed of [false, true]) {
       assert.equal(h.agents.has('source'), false, 'The temporary source agent is released');
       assert.deepEqual(h.creations[0].agentOptions, defaultSelection);
       const child = h.records.get(result.body.sessionId);
-      assert.equal(child.events[0].type, 'message-tree/version', 'Editing the first imported turn has an empty inherited prefix');
-      assert.equal(child.session.inheritedEventCount, 1);
+      assert.deepEqual(child.events.slice(0, 2).map(event => event.type), ['session/end-seed', 'message-tree/version'],
+        'Editing the first imported turn has an empty inherited prefix');
+      assert.equal(child.session.inheritedEventCount, 0);
       const message = child.events.findLast(event => event.type === 'user/message').data;
       assert.equal(message.content[0].text, action === 'edit' ? 'edited import' : 'original');
       assert.deepEqual(message.content[1], before[1].data.content[1]);
@@ -241,10 +265,10 @@ for (const selection of [undefined, { provider: '', model: '' }]) {
   });
 }
 
-for (const modern of [false, true]) {
+for (const [host, modern, forkData] of [['legacy', false, false], ['modern', true, false], ['DSH 0.4', true, true]]) {
   for (const resumed of [false, true]) {
-    test(`${modern ? 'modern' : 'legacy'} ${resumed ? 'resumed' : 'live'}: edit preserves images and rewinds history`, async () => {
-      const h = harness(modern, resumed);
+    test(`${host} ${resumed ? 'resumed' : 'live'}: edit preserves images and rewinds history`, async () => {
+      const h = harness(modern, resumed, { forkData });
       const before = structuredClone(h.records.get('source').events);
       const result = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: 'edited' });
       assert.equal(result.status, 200, JSON.stringify(result.body));
@@ -257,9 +281,11 @@ for (const modern of [false, true]) {
       assert.deepEqual(h.records.get('source').events, before, 'The original history remains unchanged');
       assert.equal(child.events.filter(event => event.type === 'user/message').length, 1);
       assert.equal(child.session.header.parentSession, 'source');
-      assert.equal(modern ? child.session.inheritedEventCount : child.session.header.seedLength, modern ? 2 : 1);
-      assert.equal(child.events[1].type, 'message-tree/version');
-      assert.equal(child.events[1].ignorable, true);
+      assert.equal(modern ? child.session.inheritedEventCount : child.session.header.seedLength, 1);
+      const marker = child.events[modern ? 2 : 1];
+      assert.equal(marker.type, 'message-tree/version');
+      assert.equal(marker.ignorable, true);
+      assert.equal(h.openData.size, 0, 'Created data always reaches its agent');
       assert.deepEqual(h.attached, [childId]);
       assert.equal(h.creations[0].agentOptions.reasoningEffort, 'max');
       assert.equal(h.resumes, resumed ? 1 : 0);
@@ -269,8 +295,8 @@ for (const modern of [false, true]) {
     });
   }
 
-  test(`${modern ? 'modern' : 'legacy'}: nested and repeated edits preserve the correct fork anchor`, async () => {
-    const h = harness(modern);
+  test(`${host}: nested and repeated edits preserve the correct fork anchor`, async () => {
+    const h = harness(modern, false, { forkData });
     const edited = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: 'B' });
     const b = edited.body.sessionId;
     h.agents.get(b).followup(h.prompt('second turn on B'));
@@ -290,14 +316,46 @@ for (const modern of [false, true]) {
     const retried = await h.request('POST', { action: 'retry', sessionId: c, turn: 2, stopPrevious: true });
     assert.equal(retried.status, 200, JSON.stringify(retried.body));
     const repeated = h.creations.at(-1);
-    assert.deepEqual(repeated.parentSource, { sessionId: b, endSeq: modern ? parent.persistedEventCount : prefixLength });
+    // A parent stored short of the cut cannot share it: the version then stores its own complete copy.
+    assert.deepEqual(repeated.parentSource, modern ? undefined : { sessionId: b, endSeq: prefixLength });
     assert.deepEqual(repeated.seed.slice(0, prefixLength), parent.events.slice(0, prefixLength));
-    assert.equal(repeated.seed[prefixLength].data.sessionId, retried.body.sessionId);
+    assert.equal(repeated.seed.length, prefixLength + (modern ? 2 : 1));
+    assert.equal(repeated.seed.at(-1).data.sessionId, retried.body.sessionId);
     const d = h.records.get(retried.body.sessionId);
     assert.equal(d.session.header.parentSession, b, 'Repeated turn-2 versions are siblings');
     assert.equal(d.events.findLast(event => event.type === 'user/message').data.content[0].text, 'C');
   });
 }
+
+test('versions made up to 1.8.1, which counted their marker as inherited, keep their place in the tree and can be edited', async () => {
+  for (const forkData of [false, true]) {
+    const h = harness(true, false, { forkData });
+    const edited = await h.request('POST', { action: 'edit', sessionId: 'source', eventSeq: 2, blockIndex: 0, text: 'B' });
+    const id = edited.body.sessionId;
+    const { session, events: [request, endSeed, marker, ...turns] } = h.records.get(id);
+    // The former layout: the prefix, the marker, then the end-seed event DSH appended itself.
+    const events = [request, marker, endSeed, ...turns].map((event, seq) => structuredClone({ ...event, seq }));
+    const old = h.makeSession(id, events, session.header, 2);
+    h.agentFor(old).followup(h.prompt('second turn on B'));
+    const versionOf = async (of, from = of) => {
+      const { body } = await h.request('GET', undefined, from);
+      const version = body.versions.find(candidate => candidate.sessionId === of);
+      return [version.targetTurn, version.parentSessionId, version.deleted === true];
+    };
+    assert.deepEqual(await versionOf(id), [1, 'source', false]);
+    const second = old.events.findLast(event => event.type === 'user/message');
+    const nested = await h.request('POST', { action: 'edit', sessionId: id, eventSeq: second.seq, blockIndex: 0, text: 'C' });
+    assert.equal(nested.status, 200, JSON.stringify(nested.body));
+    assert.deepEqual(await versionOf(nested.body.sessionId), [2, id, false]);
+    const sibling = await h.request('POST', { action: 'retry', sessionId: id, turn: 1 });
+    assert.equal(sibling.status, 200, JSON.stringify(sibling.body));
+    assert.deepEqual(await versionOf(sibling.body.sessionId), [1, 'source', false]);
+    // Its descendant's log still names it, and its own parent, after it is deleted.
+    h.records.delete(id);
+    h.agents.delete(id);
+    assert.deepEqual(await versionOf(id, nested.body.sessionId), [1, 'source', true]);
+  }
+});
 
 for (const enabled of [false, true]) {
   test(`edit and retry carry the source's Team mode (${enabled ? 'on' : 'off'}) into the branch before its turn`, async () => {
@@ -325,7 +383,7 @@ for (const enabled of [false, true]) {
       assert.ok(child.events.slice(0, child.session.inheritedEventCount).some(event => event.type === 'team/mode'));
       assert.equal(mode(h.agents.get(result.body.sessionId)), enabled);
       assert.deepEqual(child.events.slice(child.session.inheritedEventCount).map(event => event.type),
-        [...enabled ? ['team/mode'] : [], 'turn/start', 'user/message', 'turn/end']);
+        ['session/end-seed', 'message-tree/version', ...enabled ? ['team/mode'] : [], 'turn/start', 'user/message', 'turn/end']);
     }
     assert.deepEqual(source.events, before);
   });
@@ -348,6 +406,7 @@ function compactedHarness(measured, { window = 1000, maxTokens, failInfo = false
   const measuredDrafts = [];
   const h = harness(true, false, {
     sessionData,
+    forkData: sessionData !== undefined,
     // DSH 0.2.3-alpha.4 and later construct a Session over Session data.
     prepare: sessionData === undefined
       ? (id, options) => { const draft = { id, ...structuredClone(options) }; prepared.push(draft); return draft; }
@@ -409,10 +468,9 @@ for (const action of ['edit', 'retry']) {
     const startOfThree = before.findLast(event => event.type === 'turn/start').seq;
     const seed = prepared[0].seed;
     assert.deepEqual(seed.slice(0, startOfThree), before.slice(0, startOfThree));
-    assert.equal(seed.length, startOfThree + 1);
-    assert.equal(seed.at(-1).type, 'message-tree/version');
+    assert.deepEqual(seed.slice(startOfThree).map(event => event.type), ['session/end-seed', 'message-tree/version']);
     assert.deepEqual(seed.filter(event => event.type === 'compaction/start').map(event => event.data.turn), [2]);
-    assert.equal(prepared[0].inheritedEventCount, seed.length);
+    assert.equal(prepared[0].inheritedEventCount, startOfThree);
     assert.equal(prepared[0].meta.isSeeded, true);
     assert.equal(prepared[0].meta.parentSession, 'source');
   });
@@ -421,7 +479,6 @@ for (const action of ['edit', 'retry']) {
 test('on Session-data hosts the version is measured over data that is never stored', async () => {
   const stateReads = [];
   const sessionData = {
-    async create() { throw new Error('Measuring must not store a session'); },
     getState(view, key) { stateReads.push([view, key]); return { value: key }; },
     getStates(view, keys) { stateReads.push([view, keys]); return { states: {} }; },
   };
@@ -439,10 +496,9 @@ test('on Session-data hosts the version is measured over data that is never stor
     const startOfThree = before.findLast(event => event.type === 'turn/start').seq;
     const seed = data.snapshotEvents();
     assert.deepEqual(seed.slice(0, startOfThree), before.slice(0, startOfThree));
-    assert.equal(seed.length, startOfThree + 1);
-    assert.equal(seed.at(-1).type, 'message-tree/version');
+    assert.deepEqual(seed.slice(startOfThree).map(event => event.type), ['session/end-seed', 'message-tree/version']);
     assert.equal(data.seq, seed.length);
-    assert.equal(data.inheritedEventCount, seed.length);
+    assert.equal(data.inheritedEventCount, startOfThree);
     assert.equal(data.isEmpty, false);
     assert.match(data.header.id, /^session-/);
     assert.notEqual(data.header.id, result.body.sessionId);
@@ -451,13 +507,13 @@ test('on Session-data hosts the version is measured over data that is never stor
     assert.equal(data.header.parentSession, 'source');
     assert.equal(data.header.cwd, '/qa');
     assert.ok(Object.isFrozen(data.header));
-    // A Session constructed over it appends its own inherited marker, and its
-    // states fold through the host service on the one read-only view.
-    data.append([{ type: 'session/end-seed', seq: seed.length, time: 1, data: { inherited: true } }]);
+    // A Session constructed over it can append, and its states fold through
+    // the host service on the one read-only view.
+    data.append([{ type: 'compaction/start', seq: seed.length, time: 1, data: { turn: 3 } }]);
     const view = data.readonlyView();
     assert.equal(view, data.readonlyView());
     assert.equal(view.seq, seed.length + 1);
-    assert.equal(view.eventAt(seed.length).type, 'session/end-seed');
+    assert.equal(view.eventAt(seed.length).type, 'compaction/start');
     assert.equal((await view.readEvents()).length, seed.length + 1);
     assert.deepEqual(data.getState('requestHeader'), { value: 'requestHeader' });
     assert.equal(stateReads.at(-1)[0], data);
@@ -465,9 +521,13 @@ test('on Session-data hosts the version is measured over data that is never stor
     if (status === 409) {
       assert.equal(result.body.code, 'context-window');
       assert.equal(h.creations.length, 0);
+      assert.equal(h.openData.size, 0, 'Measuring must not store a session');
       assert.deepEqual([...h.records.keys()], ['source']);
     } else {
-      assert.deepEqual(h.creations[0].seed, seed.slice(0, startOfThree + 1));
+      assert.equal(h.creations.length, 1);
+      assert.deepEqual(h.creations[0].seed.slice(0, startOfThree), seed.slice(0, startOfThree));
+      assert.equal(h.creations[0].seed.length, seed.length);
+      assert.equal(h.creations[0].inheritedEventCount, data.inheritedEventCount);
     }
   }
 });

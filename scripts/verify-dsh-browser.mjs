@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { deepseekExportEntries } from '../test/fixtures/deepseek-export.mjs';
-import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings, searchBox, watchSearch } from './browser-qa-utils.mjs';
 
 const qa = await launchQA('sidebar-current');
 const { page, out, origin } = qa;
@@ -67,7 +67,7 @@ async function edit(text, index = 0, images = 2) {
   return result.sessionId;
 }
 async function search(query, count) {
-  const input = page.getByPlaceholder('Search session names');
+  const input = searchBox(page);
   if (!await input.isVisible()) await page.getByRole('button', { name: 'Search sessions', exact: true }).click();
   const previous = await page.evaluate(() => window.__qa.searchDone);
   await input.fill(query);
@@ -76,7 +76,7 @@ async function search(query, count) {
   return rows().allTextContents();
 }
 async function clearSearch() {
-  const input = page.getByPlaceholder('Search session names');
+  const input = searchBox(page);
   if (await input.isVisible()) { await input.fill(''); await input.press('Escape'); }
 }
 async function hit(query, title, target, count = 1) {
@@ -89,15 +89,14 @@ async function hit(query, title, target, count = 1) {
   return texts;
 }
 try {
+  await watchSearch(page);
   await page.evaluate(() => {
-    const qa = window.__qa, sessions = qa.ctx.get('sessions');
-    const search = sessions.search.bind(sessions);
-    qa.searchCalls = 0; qa.searchDone = 0; qa.catalogChanges = 0;
-    sessions.list.subscribe(() => qa.catalogChanges++);
-    sessions.search = async (...args) => { qa.searchCalls++; try { return await search(...args); } finally { qa.searchDone++; } };
+    const qa = window.__qa;
+    qa.catalogChanges = 0;
+    qa.ctx.get('sessions').list.subscribe(() => qa.catalogChanges++);
   });
   const root = 'session-qa-live', other = 'session-qa-cold';
-  const preflight = await page.evaluate(() => window.__qa.ctx.get('sessions').search('Original first', new AbortController().signal));
+  const preflight = await page.evaluate(() => window.__qa.search('Original first'));
   assert.ok(JSON.stringify(preflight).includes('session-qa-live'), `Official full-text search must be enabled: ${JSON.stringify(preflight)}`);
   await checkpoint('official full-text search enabled', { preflight });
   await open(root);

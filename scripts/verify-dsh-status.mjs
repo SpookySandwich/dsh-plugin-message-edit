@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA, closeSettings } from './browser-qa-utils.mjs';
+import { launchQA, closeSettings, searchBox } from './browser-qa-utils.mjs';
 
 const name = process.env.DSH_QA_PHASE || 'status';
 const qa = await launchQA(name);
@@ -126,7 +126,7 @@ try {
     assert.equal((await status(child)).pendingInteraction.kind, 'approval');
     // A deliberate root-content hit still wins over the hidden approval.
     await page.getByRole('button', { name: 'Search sessions', exact: true }).click();
-    await page.getByPlaceholder('Search session names').fill('Original first');
+    await searchBox(page).fill('Original first');
     const hit = page.locator('[class*="_searchResultRow"]').filter({ has: page.locator('[class*="_searchResultTitle"]', { hasText: 'Live: two images' }) });
     await hit.getByText(/Original first turn/).waitFor();
     await hit.click(); await mainIs(root);

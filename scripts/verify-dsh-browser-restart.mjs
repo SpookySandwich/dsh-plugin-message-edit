@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { launchQA, settleTree, closeSettings } from './browser-qa-utils.mjs';
+import { launchQA, settleTree, closeSettings, searchBox, watchSearch } from './browser-qa-utils.mjs';
 
 const qa = await launchQA('sidebar-restart');
 const { page, out, origin } = qa;
@@ -55,19 +55,18 @@ async function uiEdit(text, index) {
   return result.sessionId;
 }
 async function search(query, count) {
-  const input = page.getByPlaceholder('Search session names');
+  const input = searchBox(page);
   if (!await input.isVisible()) await page.getByRole('button', { name: 'Search sessions', exact: true }).click();
-  const before = await page.evaluate(() => window.__qa.done);
-  await input.fill(query); await page.waitForFunction(n => window.__qa.done > n, before);
+  const before = await page.evaluate(() => window.__qa.searchDone);
+  await input.fill(query); await page.waitForFunction(n => window.__qa.searchDone > n, before);
   await page.waitForFunction(n => document.querySelectorAll('[class*="_searchResultRow"]').length === n, count);
   return rows().allTextContents();
 }
-async function clear() { const input = page.getByPlaceholder('Search session names'); if (await input.isVisible()) { await input.fill(''); await input.press('Escape'); } }
+async function clear() { const input = searchBox(page); if (await input.isVisible()) { await input.fill(''); await input.press('Escape'); } }
 async function filter(name) { await clear(); await page.getByRole('button', { name: 'View options', exact: true }).click(); await page.getByRole('menuitem', { name, exact: true }).click(); }
 async function workspaceOp(operation, id) { await page.evaluate(({ operation, id }) => window.__qa.ctx.get('uiWorkspace')[operation](id), { operation, id }); }
 try {
-  await page.evaluate(() => { const qa = window.__qa, s = qa.ctx.get('sessions'), original = s.search.bind(s); qa.done = 0;
-    s.search = async (...args) => { try { return await original(...args); } finally { qa.done++; } }; });
+  await watchSearch(page);
   if (!resume) {
   const before = await (await page.request.get(origin + '/qa/state')).json();
   assert.ok(before.sessions.find(s => s.header.id === child && s.header.isSeeded));
