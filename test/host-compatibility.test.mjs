@@ -563,7 +563,7 @@ for (const action of ['edit', 'retry']) {
     for (const measured of [1000, 700]) {
       const { h, source, measuredDrafts } = compactedHarness(measured, { window: 1000 });
       const cancelled = [];
-      h.agents.get('source').cancel = reason => cancelled.push(reason);
+      h.agents.get('source').cancel = (reason, options) => cancelled.push({ reason, options });
       const result = await h.request('POST', { action, sessionId: 'source', turn: 3, eventSeq: turnThree(source).seq,
         blockIndex: 0, text: 'edited third', stopPrevious: true });
       if (measured === 1000) {
@@ -572,7 +572,8 @@ for (const action of ['edit', 'retry']) {
         assert.equal(h.creations.length, 0);
       } else {
         assert.equal(result.status, 200, JSON.stringify(result.body));
-        assert.deepEqual(cancelled, [{ kind: 'user' }]);
+        assert.deepEqual(cancelled, [{ reason: { kind: 'user' }, options: { keepInbox: true } }],
+          'Stopping the superseded reply preserves the source inbox');
         assert.equal(measuredDrafts.length, 1, 'A long history is not measured twice');
       }
     }

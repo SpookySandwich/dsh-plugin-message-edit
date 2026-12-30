@@ -105,9 +105,8 @@ export async function apply(ctx, config = {}) {
       } finally { observation[Symbol.dispose](); }
     }));
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ sessions, workspaces: ctx.workspaceRegistry.list().map(workspace => ({
-      id: workspace.id, sessionIds: workspace.sessionIds,
-    })) }));
+    res.end(JSON.stringify({ sessions, defaultPreset: ctx.get('agentPresets')?.defaultId,
+      workspaces: ctx.workspaceRegistry.list().map(workspace => ({ id: workspace.id, sessionIds: workspace.sessionIds })) }));
     } catch (error) {
       console.error('QA state failed:', error);
       res.writeHead(500, { 'content-type': 'application/json' });
@@ -138,6 +137,56 @@ export async function apply(ctx, config = {}) {
     await teams.setEnabled(agent, true);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{}');
+  } });
+  ctx.webServer.register({ kind: 'exact', path: '/qa/default-preset', handler: async (req, res) => {
+    if (!localRequest(req, res, 'POST')) return;
+    try {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { preset } = JSON.parse(body);
+      assert.ok(['chat', 'ptc'].includes(preset));
+      await ctx.get('settings').update('agent-preset-registry', { selectedDefault: preset });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ preset: ctx.get('agentPresets').defaultId }));
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: String(error) }));
+    }
+  } });
+  ctx.webServer.register({ kind: 'exact', path: '/qa/permissions', handler: async (req, res) => {
+    if (!localRequest(req, res, 'POST')) return;
+    const permissions = ctx.get('permissionPresets');
+    if (typeof permissions?.set !== 'function') { res.writeHead(404); res.end('{}'); return; }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { action, sessionId } = JSON.parse(body);
+    const agentOptions = { provider: 'qa-local', model: 'qa-model' };
+    let handle;
+    try {
+      assert.ok(['create', 'inspect', 'custom'].includes(action));
+      if (action === 'create') {
+        assert.equal(sessionId, 'session-qa-permissions');
+        handle = await ctx.agents.create({ sessionId, meta: { cwd }, agentOptions });
+        const { agent } = handle;
+        ctx.sessionTitle.rename(agent.session, 'Historical permission change');
+        for (const text of ['First permission fixture turn.', 'Second permission fixture turn.']) {
+          agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }));
+          await agent.whenIdle();
+        }
+        permissions.set(agent.session, 'read-only');
+        await workspace.attachSession(sessionId);
+      }
+      const agent = handle?.agent ?? ctx.agents.get(sessionId)
+        ?? (handle = await ctx.agents.resume({ resumeSessionId: sessionId, agentOptions })).agent;
+      assert.equal(agent.session.header.cwd, cwd, 'Only this disposable fixture workspace may be used');
+      if (action === 'custom') ctx.get('approval').setPolicy(agent, 'never');
+      await ctx.sessions.flush(agent.session);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ preset: permissions.current(agent.session) }));
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: String(error) }));
+    } finally { await handle?.dispose(); }
   } });
   ctx.webServer.register({ kind: 'exact', path: '/qa/image-only', handler: async (req, res) => {
     if (!localRequest(req, res, 'POST')) return;

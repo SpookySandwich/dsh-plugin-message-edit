@@ -12,9 +12,11 @@
 dsh plugin --profile web add dsh-plugin-message-edit
 ```
 
-桌面版把 `web` 换成 `desktop`。安装后重启 DSH。插件支持在 DSH `0.4.0-rc.1` 中编辑和重试历史消息。
+桌面版把 `web` 换成 `desktop`。安装后重启 DSH。编辑和重试已在 DSH `0.4.0-rc.2` 和 `0.4.1-alpha.1` 上验证。
 
 把鼠标移到消息上，点铅笔修改。修改时也可以移除或添加图片。用 `‹ 2/2 ›` 切换版本，或打开 **版本** 查看所有分支。
+
+编辑或重试时，新分支沿用当前版本的会话模式和权限设置。如果当前版本没有记录会话模式，就使用 DSH 当前的默认模式。如果编辑或重试停止了原回复，原对话中排队的消息仍会保留。
 
 ![版本树](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/tree-demo.png)
 

@@ -224,12 +224,15 @@ if (process.env.DSH_QA_IMPORT === '1') {
     ownMarker(child);
     assert.equal(child.events.filter(event => event.type === 'session/end-seed').length, 1);
     assert.equal(child.header.parentSession, id);
-    assert.equal(child.header.agentPreset, 'standard', 'Imported branches must record the configured default preset');
+    const defaultPreset = before.defaultPreset ?? 'standard';
+    assert.equal(child.header.agentPreset, defaultPreset, 'Imported branches must record the configured default preset');
     assert.equal(child.header.cwd, source.header.cwd);
     assert.ok(after.workspaces.some(workspace => workspace.sessionIds.includes(id) && workspace.sessionIds.includes(child.header.id)));
     const header = child.events.findLast(event => event.type === 'request/header').data.header;
     const tools = header.tools.map(tool => tool.name);
-    for (const name of ['read', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'todo_write', 'subagent']) {
+    const expectedTools = defaultPreset === 'ptc' ? ['run_code']
+      : ['read', 'write', 'edit', 'grep', 'glob', 'web_fetch', 'todo_write', 'subagent'];
+    for (const name of expectedTools) {
       assert.ok(tools.includes(name), `Default preset tool ${name} must be available to imported ${action} turn ${turn}`);
     }
     const route = header.config;
@@ -251,4 +254,107 @@ if (process.env.DSH_QA_IMPORT === '1') {
     assert.equal(tree.versions.find(version => version.sessionId === id).targetTurn, undefined);
   }
   console.log(`Imported history (${phase}): real ZIP upload, headerless edit/retry, tool prefix, image/file retention, error turn, workspace, default preset tools, model reply and version tree passed.`);
+
+  // Agent Mode is the profile default from DSH 0.4.1-alpha.1.
+  if (before.defaultPreset === 'ptc' && phase !== undefined) {
+    const firstText = 'First edit with Chat as the new-task default.';
+    const repeatedText = 'Repeated edit after changing the new-task default to Agent Mode.';
+    const assertChatBranch = session => {
+      assert.ok(session);
+      assert.equal(session.header.parentSession, id, 'Share the imported original’s history');
+      assert.equal(session.header.agentPreset, 'chat', 'Keep the edited version’s recorded mode');
+      const tools = session.events.find(event => event.type === 'request/header').data.header.tools.map(tool => tool.name);
+      assert.ok(tools.includes('web_fetch'), 'The first model request uses Chat tools');
+      assert.ok(!tools.includes('run_code'), 'The first model request must not expose Agent Mode execution');
+      assert.equal(session.events.filter(event => event.type === 'turn/start').length, 1);
+    };
+    if (phase === 'fresh') {
+      async function setDefaultPreset(preset) {
+        const response = await request('/qa/default-preset', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ preset }) });
+        const result = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(result));
+        assert.equal(result.preset, preset);
+      }
+      async function editFirstTurn(session, text) {
+        const original = session.events.find(isUser);
+        const blockIndex = original.data.content.findIndex(block => block.type === 'text');
+        const result = await post({ action: 'edit', sessionId: session.header.id, eventSeq: original.seq, blockIndex, text });
+        return (await state()).sessions.find(session => session.header.id === result.sessionId);
+      }
+      assert.equal(source.header.agentPreset, undefined);
+      assert.ok(!source.events.some(event => event.type === 'agent-preset/selected'));
+      await setDefaultPreset('chat');
+      const first = await editFirstTurn(source, firstText);
+      assertChatBranch(first);
+      await setDefaultPreset('ptc');
+      const repeated = await editFirstTurn(first, repeatedText);
+      assertChatBranch(repeated);
+      assert.equal(repeated.inheritedEventCount, first.inheritedEventCount);
+      assert.deepEqual(repeated.events.slice(0, repeated.inheritedEventCount), first.events.slice(0, first.inheritedEventCount));
+    } else {
+      for (const text of [firstText, repeatedText]) {
+        assertChatBranch(before.sessions.find(session => session.header.parentSession === id
+          && ownMarker(session).data.effect.after === text));
+      }
+    }
+    console.log(`Imported repeated edit (${phase}): both branches kept Chat mode and its first-request tools with Agent Mode as the new-task default.`);
+  }
+}
+
+const permissionSource = 'session-qa-permissions';
+const permissionEdit = 'First turn edited after switching to Read Only.';
+const customEdit = 'First turn edited again after a separate approval change.';
+async function permission(action, sessionId) {
+  const response = await request('/qa/permissions', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action, sessionId }) });
+  const result = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(result));
+  return result.preset;
+}
+function assertBranchPermissions(session, approval) {
+  const firstTurn = session.events.find(event => event.type === 'turn/start');
+  assert.ok(firstTurn);
+  const beforePrompt = session.events.slice(0, firstTurn.seq);
+  assert.equal(beforePrompt.findLast(event => event.type === 'permission/preset')?.data.preset, 'read-only');
+  assert.equal(beforePrompt.findLast(event => event.type === 'sandbox/mode')?.data.mode, 'read-only');
+  assert.equal(beforePrompt.findLast(event => event.type === 'approval/policy')?.data.policy, approval);
+}
+if (phase === 'fresh') {
+  assert.equal(await permission('create', permissionSource), 'read-only');
+  const source = (await state()).sessions.find(session => session.header.id === permissionSource);
+  const original = source.events.find(isUser);
+  assert.ok(source.events.findLast(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only').seq
+    > source.events.findLast(event => event.type === 'turn/end').seq, 'The restriction must be set after both completed turns');
+  const edit = (sessionId, eventSeq, text) => post({ action: 'edit', sessionId, eventSeq, blockIndex: 0, text, stopPrevious: true });
+  const edited = await edit(permissionSource, original.seq, permissionEdit);
+  const retried = await post({ action: 'retry', sessionId: permissionSource, turn: 1, stopPrevious: true });
+  const branches = (await state()).sessions;
+  const firstEdit = branches.find(session => session.header.id === edited.sessionId);
+  assertBranchPermissions(firstEdit, 'ask');
+  assertBranchPermissions(branches.find(session => session.header.id === retried.sessionId), 'ask');
+  assert.equal(await permission('inspect', edited.sessionId), 'read-only');
+  assert.equal(await permission('inspect', retried.sessionId), 'read-only');
+  const customSource = await edit(permissionSource, original.seq, 'First turn as a source for an approval override.');
+  assert.equal(await permission('custom', customSource.sessionId), 'custom');
+  const overridden = (await state()).sessions.find(session => session.header.id === customSource.sessionId);
+  const repeated = await edit(customSource.sessionId, overridden.events.find(isUser).seq, customEdit);
+  const custom = (await state()).sessions.find(session => session.header.id === repeated.sessionId);
+  assert.equal(custom.header.parentSession, permissionSource, 'A repeated edit still shares the original prefix');
+  assertBranchPermissions(custom, 'never');
+  assert.equal(await permission('inspect', repeated.sessionId), 'custom');
+  assert.equal(await permission('inspect', permissionSource), 'read-only');
+  console.log('Edit, Retry, and a repeated edit preserved source permissions before the first branch prompt.');
+} else if (phase === 'restart') {
+  const branches = before.sessions.filter(session => session.header.parentSession === permissionSource);
+  const edited = branches.find(session => ownMarker(session).data.effect.after === permissionEdit);
+  const retried = branches.find(session => ownMarker(session).data.effect.operation === 'retry');
+  const custom = branches.find(session => ownMarker(session).data.effect.after === customEdit);
+  for (const [branch, approval, preset] of [[edited, 'ask', 'read-only'], [retried, 'ask', 'read-only'], [custom, 'never', 'custom']]) {
+    assert.ok(branch && !branch.live, 'Restore each permission fixture branch from disk');
+    assertBranchPermissions(branch, approval);
+    assert.equal(branch.events.findLast(event => event.type === 'approval/policy')?.data.policy, approval);
+    assert.equal(await permission('inspect', branch.header.id), preset);
+  }
+  console.log('Both permissions-preserving branches and the custom approval change survived restart.');
 }

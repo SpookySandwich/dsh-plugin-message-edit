@@ -12,9 +12,11 @@ Edit an earlier message in [DSH](https://github.com/deepseek-ai/deepseek-harness
 dsh plugin --profile web add dsh-plugin-message-edit
 ```
 
-For DSH Desktop, replace `web` with `desktop`. Restart DSH after installation. The plugin supports editing and retrying earlier messages on DSH `0.4.0-rc.1`.
+For DSH Desktop, replace `web` with `desktop`. Restart DSH after installation. Editing and retrying have been verified on DSH `0.4.0-rc.2` and `0.4.1-alpha.1`.
 
 Hover over a message and click the pencil. While editing, you can also remove or add images. Use `‹ 2/2 ›` to switch replies, or open **Versions** to see all branches.
+
+A new edit or retry branch keeps the session mode and permission settings of the version you’re working from. If that version has no recorded mode, DSH uses its current default. If an edit or retry stops an in-progress reply, queued messages stay in the source conversation.
 
 ![Version tree](https://raw.githubusercontent.com/SpookySandwich/dsh-plugin-message-edit/b0b29c54b15060ea6eaf86d1f8386a6c598538d1/assets/tree-demo.png)
 
